@@ -522,7 +522,7 @@ ON YOUR COMPUTER (Windows, Mac or Linux — not your phone):
        GEMINI_API_KEY=your_key_here
        SUPABASE_URL=https://yourproject.supabase.co
        SUPABASE_SERVICE_KEY=your_service_role_key
-       MAIL_ADDRESS=thomasdeluca0727@gmail.com
+       MAIL_ADDRESS=you@example.com
        MAIL_APP_PASSWORD=your_google_app_password
 
      Both Supabase values are in Supabase under Settings > API. Use the

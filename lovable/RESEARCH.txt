@@ -74,7 +74,7 @@ WHAT THEY ACTUALLY DO, AND WHAT YOU SHOULD DO
 
     employer replies to  apply@yourdomain.xyz
              |
-             +--> forwarded to thomasdeluca0727@gmail.com   (you see everything)
+             +--> forwarded to you@example.com   (you see everything)
              |
              +--> Email Worker parses it, classifies it with Gemini, and
                   writes it into the emails table            (app sees everything)
@@ -90,7 +90,7 @@ ON PUTTING YOUR PERSONAL ADDRESS ON APPLICATIONS
   You still receive every email in your normal Gmail — the forwarding is
   invisible to you. But the app can also see them, which is the entire
   point. And thomas@tdeluca.xyz reads more professionally on an application
-  than thomasdeluca0727@gmail.com.
+  than you@example.com.
 
   If you insist on the personal address on applications, the receiving half
   of this stops working and the Inbox screen stays empty.
