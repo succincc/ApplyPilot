@@ -55,7 +55,7 @@ In `~/.applypilot/profile.json`:
 
 ```json
 "personal": {
-  "email": "succincc@gmail.com",
+  "email": "you@example.com",
   ...
 }
 ```
@@ -118,7 +118,7 @@ applypilot apply --dry-run --limit 1
 
 Dry run fills a real form on a real posting and stops before clicking Submit.
 Watch the Chrome window. If the fields are correct, remove `--dry-run` and let
-one real application go through. Check `succincc@gmail.com` for the confirmation.
+one real application go through. Check `you@example.com` for the confirmation.
 
 **That confirmation email is the moment the machine is real.** Everything before
 it is setup; everything after it is volume.
