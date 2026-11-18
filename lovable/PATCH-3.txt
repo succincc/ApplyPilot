@@ -1,0 +1,1291 @@
+================================================================================
+  APPLYPILOT — PATCH 3
+  The inbox. Replies arrive in the panel, sorted, matched to the job,
+  answered.
+  Attach this to Lovable AFTER Patch 2 has finished. Do not rebuild anything.
+================================================================================
+
+READ FIRST
+
+This is an ADDITION to the working app. Everything that exists keeps working.
+
+What it does: every reply from an employer lands in the panel, filed as
+interview / offer / rejection / action needed / confirmation, attached to the
+application it answers, with a reply already written.
+
+There are three moving parts:
+
+  1. A Google Apps Script in the user's own Google account, which reads their
+     Gmail and posts new messages here. The user installs this themselves —
+     you cannot do it for them. Just tell them it is ready.
+  2. An Edge Function that classifies, matches and drafts.
+  3. An Inbox screen.
+
+
+--------------------------------------------------------------------------------
+  WHY GMAIL AND NOT AN EMAIL SERVICE — do not substitute this
+--------------------------------------------------------------------------------
+
+The conventional approach is a domain plus a transactional email provider
+(Resend, Postmark, SendGrid, Cloudflare Email Routing). Do NOT switch to one.
+Three reasons, in order of importance:
+
+  - It costs money every year. This system is free, permanently, by design.
+  - Mail from a domain registered last week lands in spam. The replies would
+    silently stop arriving and nobody would know why.
+  - Employers reply to the address on the application. That address is the
+    user's real Gmail. Routing around it means re-plumbing their mail rather
+    than reading it.
+
+Apps Script runs in the user's own Google account, free, with 20,000 outbound
+requests and 90 minutes of runtime a day. This uses a few seconds every five
+minutes. Replies go out from the same address that applied, in the same
+thread, with the deliverability of an established mailbox.
+
+If you think you have a better idea here, say so in your report rather than
+implementing it.
+
+
+================================================================================
+  PART 1 — DATABASE
+================================================================================
+
+Run this migration. It is idempotent and only adds.
+
+```sql
+-- ============================================================================
+-- PATCH 3 — the inbox: replies in the panel, sorted, answered
+-- Idempotent. Safe to run on the existing database.
+-- ============================================================================
+
+-- ---------------------------------------------------------------------------
+-- emails: enough to show a thread, draft a reply, and prove it was sent
+-- ---------------------------------------------------------------------------
+alter table emails add column if not exists thread_id    text;
+alter table emails add column if not exists to_addr      text;
+alter table emails add column if not exists direction    text default 'in';
+alter table emails add column if not exists confidence   text default 'high';
+alter table emails add column if not exists classify_why text;
+alter table emails add column if not exists reply_draft  text;
+alter table emails add column if not exists reply_state  text default 'none';
+alter table emails add column if not exists replied_at   timestamptz;
+alter table emails add column if not exists reply_error  text;
+
+alter table emails drop constraint if exists emails_direction_check;
+alter table emails add constraint emails_direction_check
+  check (direction in ('in','out'));
+
+-- none     : no reply wanted (a rejection, a receipt, a no-reply sender)
+-- draft    : written, waiting for you to look at it
+-- approved : you pressed send, or auto-reply is on — the bridge will send it
+-- sent     : gone
+-- failed   : the bridge tried and could not; reply_error says why
+alter table emails drop constraint if exists emails_reply_state_check;
+alter table emails add constraint emails_reply_state_check
+  check (reply_state in ('none','draft','approved','sent','failed'));
+
+create index if not exists idx_emails_received on emails(received_at desc);
+create index if not exists idx_emails_category on emails(category);
+create index if not exists idx_emails_reply    on emails(reply_state);
+create index if not exists idx_emails_unread    on emails(is_read) where is_read = false;
+
+-- ---------------------------------------------------------------------------
+-- Where the bridge keeps its place in the mailbox
+-- ---------------------------------------------------------------------------
+-- Without a cursor the bridge either re-reads the whole mailbox every run or
+-- loses mail when a run fails. It stores the timestamp of the newest message
+-- it has handled and asks Gmail only for what came after.
+create table if not exists email_sync (
+  id           int primary key default 1,
+  last_seen_at timestamptz,
+  last_run_at  timestamptz,
+  last_status  text,
+  last_error   text,
+  seen_count   int default 0,
+  constraint email_sync_single_row check (id = 1)
+);
+insert into email_sync (id) values (1) on conflict (id) do nothing;
+
+-- ---------------------------------------------------------------------------
+-- settings
+-- ---------------------------------------------------------------------------
+-- The address that goes on applications. Separate from the login email on
+-- purpose: the login is how you get into the panel, this is where employers
+-- write to you, and conflating them means changing one changes the other.
+alter table profile add column if not exists contact_email text;
+
+-- Off by default. Turning it on lets replies go out with nobody reading them
+-- first, which is what you asked for — but it should be a decision you made,
+-- not a default you inherited.
+alter table profile add column if not exists auto_reply boolean default false;
+
+-- ---------------------------------------------------------------------------
+-- RLS
+-- ---------------------------------------------------------------------------
+alter table email_sync enable row level security;
+drop policy if exists owner_all on email_sync;
+create policy owner_all on email_sync for all to authenticated using (true) with check (true);
+
+-- ---------------------------------------------------------------------------
+-- The inbox view
+-- ---------------------------------------------------------------------------
+create or replace view v_inbox as
+select
+  e.id, e.message_id, e.thread_id, e.from_addr, e.subject, e.snippet,
+  e.received_at, e.category, e.confidence, e.classify_why,
+  e.is_read, e.reply_draft, e.reply_state, e.replied_at, e.reply_error,
+  e.job_id,
+  j.title    as job_title,
+  j.company  as job_company,
+  j.status   as job_status
+from emails e
+left join jobs j on j.id = e.job_id
+where e.direction = 'in'
+order by e.received_at desc;
+
+-- ---------------------------------------------------------------------------
+-- The number that matters most
+-- ---------------------------------------------------------------------------
+-- Confirmations are individually worthless and collectively the only
+-- independent proof anything was submitted. If the applier reports 40 sent
+-- and 12 receipts arrive, that gap is the real story — the applier is
+-- marking jobs applied that never landed. Nothing else in the system can
+-- tell you that, because everything else is the applier's own word.
+create or replace view v_email_stats as
+select
+  count(*) filter (where direction = 'in')                      as received,
+  count(*) filter (where direction = 'in' and is_read = false)  as unread,
+  count(*) filter (where category = 'interview')                as interviews,
+  count(*) filter (where category = 'offer')                    as offers,
+  count(*) filter (where category = 'rejection')                as rejections,
+  count(*) filter (where category = 'action_needed')            as action_needed,
+  count(*) filter (where category = 'confirmation')             as confirmations,
+  count(*) filter (where category = 'other')                    as other,
+  count(*) filter (where reply_state = 'draft')                 as drafts_waiting,
+  count(*) filter (where reply_state = 'sent')                  as replies_sent,
+  count(*) filter (where reply_state = 'failed')                as replies_failed,
+  (select count(*) from jobs where status in
+     ('applied','interview','offer','rejected'))                as applications_sent,
+  (select count(*) from emails where category = 'confirmation') as applications_confirmed
+from emails;
+
+-- ---------------------------------------------------------------------------
+-- An email that lands on a job should move the job
+-- ---------------------------------------------------------------------------
+-- An interview invitation that leaves the job sitting at 'applied' means the
+-- panel shows a stale pipeline, and the whole point of reading the mail is to
+-- know where things actually stand.
+create or replace function sync_job_from_email() returns trigger as $$
+begin
+  if new.job_id is null or new.direction <> 'in' then
+    return new;
+  end if;
+
+  if new.category = 'offer' then
+    update jobs set status = 'offer' where id = new.job_id;
+
+  elsif new.category = 'interview' then
+    -- Never walk a job backwards: an interview invitation arriving after an
+    -- offer must not demote the offer.
+    update jobs set status = 'interview'
+      where id = new.job_id and status not in ('offer');
+
+  elsif new.category = 'rejection' then
+    update jobs set status = 'rejected'
+      where id = new.job_id and status not in ('offer','interview');
+
+  elsif new.category = 'confirmation' then
+    -- Independent proof the application landed.
+    update jobs
+       set confirm_state = 'confirmed',
+           confirmed_at  = coalesce(confirmed_at, new.received_at, now())
+     where id = new.job_id;
+  end if;
+
+  return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists trg_sync_job_from_email on emails;
+create trigger trg_sync_job_from_email
+  after insert or update of category on emails
+  for each row execute function sync_job_from_email();
+```
+
+Note the trigger at the bottom. An interview invitation that leaves the job
+sitting at 'applied' means the pipeline on the dashboard is a lie, so an
+email that lands on a job moves the job. It never walks a job backwards —
+a stray interview mail arriving after an offer will not demote the offer.
+
+
+================================================================================
+  PART 2 — SHARED CODE
+================================================================================
+
+Add as `_shared/classify.ts`, beside the `_shared` files from Patch 2.
+
+This is the file with the real logic in it. Read the comment at the top before
+changing anything in it: the rule ORDER is the design, not a style choice.
+
+```typescript
+// ============================================================================
+// classify.ts — sorts the replies, matches them to the job, drafts the answer.
+//
+// Once applications go out in volume the inbox is the only place the truth
+// lives. A hundred applications produce a hundred automated confirmations,
+// eighty rejections, and the three emails that actually matter buried among
+// them. Finding those three by hand defeats the point of automating the rest.
+//
+// THE TRAP THIS FILE EXISTS TO AVOID:
+//
+// The obvious classifier looks for "interview" and calls it an interview.
+// But rejections are written like this:
+//
+//   "After careful review we have decided not to move your application
+//    forward to the interview stage."
+//
+// Keyword matching files that as good news. That is the worst error this
+// system can make — not because it loses information, but because the panel
+// then tells you that you have an interview you do not have. So rejection is
+// tested FIRST, and every later rule assumes rejection has been ruled out.
+// ============================================================================
+
+export type Category =
+  | "rejection"
+  | "interview"
+  | "offer"
+  | "action_needed"
+  | "confirmation"
+  | "other";
+
+export type Classified = {
+  category: Category;
+  confidence: "high" | "low";
+  why: string;              // which rule fired, so a wrong call is auditable
+};
+
+const re = (...parts: string[]) => new RegExp(parts.join("|"), "i");
+
+// Boilerplate that makes everything after it hypothetical. The standard
+// application receipt ends:
+//
+//   "If your qualifications match our needs, we will contact you to
+//    schedule an interview."
+//
+// Read as a whole, that sentence promises an interview. It is a receipt. So
+// the interview and offer rules are tested only against sentences that are
+// not framed this way — and the markers are deliberately about SELECTION
+// rather than any "if", because "if you are available Thursday, let's
+// schedule a call" is a real interview request.
+const HYPOTHETICAL = re(
+  "\\bif (?:you|your)\\b.{0,70}\\b(?:selected|shortlisted|chosen|qualif|match(?:es)?|a (?:good )?fit|move forward|advance|under consideration|progress)",
+  "\\bif your (?:application|r.sum.|resume|background|experience|skills|profile|candidacy)\\b",
+  "\\bshould (?:you|your|we)\\b.{0,70}\\b(?:selected|qualif|match|progress|advance|decide)",
+  "\\bif (?:we|there) (?:determine|decide|believe|is|are)\\b",
+  "\\bif we\\b.{0,40}\\b(?:extend|offer|hire|select|proceed|move forward)\\b",
+  "\\bin the event (?:that )?(?:you|we)\\b",
+  "\\bmay be (?:contacted|invited|asked)\\b",
+  "\\bcandidates (?:who|that) (?:are|match)\\b",
+);
+
+/**
+ * The message with hypothetical sentences removed.
+ *
+ * Splitting on sentence boundaries rather than stripping phrases keeps a real
+ * request intact when it happens to sit next to boilerplate — a recruiter who
+ * writes a genuine invitation above a legal footer should still be read as
+ * one.
+ */
+function literalText(text: string): string {
+  return text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .filter((sentence) => !HYPOTHETICAL.test(sentence))
+    .join(" ");
+}
+
+// Checked in this order. Order is the whole design.
+//
+// `decisive` marks a rule trustworthy enough to settle the matter from the
+// subject line alone. Confirmation is NOT one of them, because "Thank you for
+// your interest in Target" is the standard subject on both a receipt and a
+// rejection. Deciding from that subject files rejections as confirmations —
+// which hides the bad news and inflates the confirmation count that is
+// supposed to be the audit trail. So confirmation is only ever reached after
+// the body has been read.
+// `literalOnly` marks a rule that must not fire inside a hypothetical
+// sentence — see HYPOTHETICAL above.
+const RULES: Array<{
+  cat: Category; why: string; decisive: boolean; literalOnly?: boolean; test: RegExp;
+}> = [
+  // --- 1. REJECTION, before anything else ---------------------------------
+  // These phrases are near-universal in ATS rejection templates and do not
+  // appear in good news. "move forward with other candidates" is the single
+  // most common sentence in American hiring.
+  {
+    cat: "rejection", decisive: true, why: "rejection phrasing",
+    test: re(
+      "\\bwe (?:have |will )?(?:decided|elected|chosen) (?:not|to not)\\b",
+      "\\bnot (?:to )?(?:move|moving|proceed|progress)(?:ing)? (?:you|your|forward)\\b",
+      "\\b(?:move|moving|proceed|proceeding) forward with other\\b",
+      "\\bpursu(?:e|ing) other (?:candidates|applicants)\\b",
+      "\\bselected another candidate\\b",
+      "\\bwill not be (?:moving|proceeding|progressing|advancing)\\b",
+      "\\bunable to (?:offer|move|proceed|progress)\\b",
+      "\\bno longer under consideration\\b",
+      "\\byour application (?:was|has been) (?:unsuccessful|declined|rejected)\\b",
+      "\\bnot (?:be )?(?:a |the )?(?:right|best) (?:fit|match) (?:at this time|for this)\\b",
+      "\\b(?:position|role|req|requisition) (?:has been |was )?(?:closed|filled|cancell?ed)\\b",
+      "\\bdecided to (?:go|proceed) (?:in a different direction|with another)\\b",
+      "\\bwe (?:regret|are sorry) to (?:inform|share|let you know)\\b",
+      "\\bkeep your (?:resume|r.sum.|application|details) on file\\b",
+    ),
+  },
+
+  // --- 2. OFFER -----------------------------------------------------------
+  {
+    cat: "offer", decisive: true, literalOnly: true, why: "offer language",
+    test: re(
+      "\\b(?:offer of|offer for) (?:employment|the position)\\b",
+      "\\bpleased to (?:offer|extend)\\b",
+      "\\bformal offer\\b",
+      "\\boffer letter\\b",
+      "\\bextend(?:ing)? (?:you )?an offer\\b",
+      "\\bwelcome (?:you )?(?:to|aboard)\\b.{0,40}\\bteam\\b",
+      "\\bcontingent offer\\b",
+    ),
+  },
+
+  // --- 3. INTERVIEW -------------------------------------------------------
+  // Only reached once rejection is ruled out, so a bare "interview" is safe
+  // here — but these still require a scheduling or advancement verb, because
+  // confirmations say "if selected for an interview we will contact you".
+  {
+    cat: "interview", decisive: true, literalOnly: true, why: "interview or scheduling request",
+    test: re(
+      "\\b(?:schedule|scheduling|set up|arrange|book) (?:a |an |some )?(?:time|call|chat|meeting|interview|conversation|screen)\\b",
+      "\\b(?:invite|inviting|invitation) (?:you )?to\\b.{0,30}\\b(?:interview|call|chat|conversation|screen)\\b",
+      "\\b(?:would|'d) (?:like|love) to (?:speak|talk|chat|meet|connect)\\b",
+      "\\bavailability (?:for|to)\\b.{0,30}\\b(?:call|interview|chat|meeting|screen)\\b",
+      "\\b(?:are you|would you be) available\\b",
+      "\\b(?:move|moving|advance|advancing|progress|progressing) (?:you |your |to )?(?:forward |on )?to the (?:next|interview|first)\\b",
+      "\\bnext (?:step|steps|stage|round)\\b",
+      "\\bphone screen\\b",
+      "\\bhiring manager would like\\b",
+      "\\bpick a time\\b",
+      "\\b(?:calendly|book(?:ings)?\\.|greenhouse\\.io/guides|savvycal|cal\\.com)\\b",
+    ),
+  },
+
+  // --- 4. ACTION NEEDED ---------------------------------------------------
+  // Assessments, forms, verification. These have deadlines, which is why they
+  // outrank confirmation: a confirmation can wait, a 48-hour assessment
+  // cannot.
+  {
+    cat: "action_needed", decisive: true, why: "something is required of you",
+    test: re(
+      "\\b(?:complete|finish|take) (?:the |your |a |an )?(?:assessment|test|questionnaire|survey|exercise|challenge|screening)\\b",
+      "\\b(?:hackerrank|codility|codesignal|hirevue|hirevue|karat|woven|coderbyte|predictive index|wonderlic)\\b",
+      "\\b(?:video|one-way) interview\\b",
+      "\\baction (?:is )?required\\b",
+      "\\b(?:additional|more) information (?:is )?(?:needed|required|requested)\\b",
+      "\\b(?:verify|confirm) your (?:email|identity|account)\\b",
+      "\\b(?:please )?(?:fill out|complete|submit)\\b.{0,30}\\b(?:form|paperwork|documents?)\\b",
+      "\\bwithin (?:the next )?\\d+ (?:hours|days|business days)\\b",
+      "\\bexpires?\\b.{0,20}\\b(?:hours|days)\\b",
+      "\\breset your password\\b",
+    ),
+  },
+
+  // --- 5. CONFIRMATION ----------------------------------------------------
+  // Receipts. Individually worthless, collectively the audit trail: if the
+  // applier claims 40 sent and 12 confirmations arrive, that gap is the most
+  // important number in the system.
+  {
+    cat: "confirmation", decisive: false, why: "application receipt",
+    test: re(
+      "\\b(?:thank you|thanks) for (?:your )?(?:applying|application|your interest|submitting)\\b",
+      "\\b(?:we|application) (?:have |has )?(?:received|got)\\b.{0,30}\\bapplication\\b",
+      "\\byour application (?:was|has been|is) (?:received|submitted|complete)\\b",
+      "\\bapplication (?:received|submitted|confirmation)\\b",
+      "\\bwe('ve| have) got your application\\b",
+      "\\bsuccessfully (?:applied|submitted)\\b",
+      "\\bif (?:your|you)\\b.{0,40}\\b(?:match|selected|shortlisted)\\b.{0,40}\\bwe will\\b",
+    ),
+  },
+];
+
+/**
+ * Classify one email from its subject and body.
+ *
+ * Returns low confidence with category "other" when nothing fires — the
+ * caller can then spend a model call on it. Rules handle the overwhelming
+ * majority, which keeps the free AI quota for the work that needs judgement.
+ */
+export function classifyEmail(subject?: string | null, body?: string | null): Classified {
+  // Subject lines are written to be classified and carry far less noise than
+  // bodies (which end in legal boilerplate and unsubscribe links), so weight
+  // the subject by scanning it first with the same rules.
+  const subj = (subject || "").slice(0, 500);
+  const text = `${subj}\n${(body || "").slice(0, 6000)}`;
+  const literal = literalText(text);
+  const literalSubj = literalText(subj);
+  const against = (rule: { literalOnly?: boolean }, full: string, lit: string) =>
+    rule.literalOnly ? lit : full;
+
+  // 1. A decisive rule in the subject line settles it.
+  for (const rule of RULES) {
+    if (rule.decisive && rule.test.test(against(rule, subj, literalSubj))) {
+      return { category: rule.cat, confidence: "high", why: `${rule.why} (subject)` };
+    }
+  }
+  // 2. A decisive rule anywhere in the message settles it. This runs before
+  //    any weak rule so that a rejection body always beats a receipt-shaped
+  //    subject line.
+  for (const rule of RULES) {
+    if (rule.decisive && rule.test.test(against(rule, text, literal))) {
+      return { category: rule.cat, confidence: "high", why: rule.why };
+    }
+  }
+  // 3. Only now the weak rules.
+  for (const rule of RULES) {
+    if (rule.test.test(against(rule, text, literal))) {
+      return { category: rule.cat, confidence: "high", why: rule.why };
+    }
+  }
+  return { category: "other", confidence: "low", why: "no rule matched" };
+}
+
+// ---------------------------------------------------------------------------
+// Matching an email to the job it is about
+// ---------------------------------------------------------------------------
+
+const CORP_NOISE =
+  /\b(inc|llc|ltd|limited|corp|corporation|company|co|group|holdings|plc|llp|the|and|of|usa|us|global|international|services|solutions|systems|technologies|partners)\b/g;
+
+/** Distinctive lowercase tokens from a company name. */
+function nameTokens(company?: string | null): string[] {
+  if (!company) return [];
+  return company.toLowerCase()
+    .replace(CORP_NOISE, " ")
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4);
+}
+
+export type JobRef = { id: string; company?: string | null; title?: string | null };
+
+/**
+ * Work out which application an email is a reply to.
+ *
+ * Deliberately conservative. A wrong match attaches a rejection to the wrong
+ * job and corrupts the only honest record of what is happening, so when the
+ * evidence is thin this returns null and the email stays unattached — which
+ * is visibly incomplete rather than quietly wrong.
+ */
+export function matchJob(
+  email: { from_addr?: string | null; subject?: string | null; body?: string | null },
+  jobs: JobRef[],
+): string | null {
+  const from = (email.from_addr || "").toLowerCase();
+  const domain = from.split("@")[1] || "";
+  // Strip the public suffix and any ATS host, leaving the brand: a mail from
+  // "no-reply@target.greenhouse-mail.io" should still read as "target".
+  const domainWords = domain
+    .replace(/\.(com|org|net|io|co|us|jobs|careers)(\.[a-z]{2})?$/, "")
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4 && !/^(mail|smtp|email|notification|no|reply|noreply|greenhouse|lever|workday|myworkday|icims|taleo|smartrecruiters|ashby|workable|jobvite|bamboohr)$/.test(w));
+
+  const haystack = `${email.subject || ""}\n${(email.body || "").slice(0, 4000)}`.toLowerCase();
+
+  let best: { id: string; score: number } | null = null;
+
+  for (const job of jobs) {
+    const tokens = nameTokens(job.company);
+    if (!tokens.length) continue;
+
+    let score = 0;
+    // Sender domain carrying the company name is the strongest signal there
+    // is — an automated mail from the employer's own domain.
+    if (tokens.some((t) => domainWords.some((d) => d.includes(t) || t.includes(d)))) score += 10;
+    // Company named in the subject or body.
+    if (tokens.some((t) => haystack.includes(t))) score += 4;
+    // Exact job title present. Only meaningful alongside the company, which
+    // the threshold below enforces — titles like "Analyst" are everywhere.
+    const title = (job.title || "").toLowerCase();
+    if (title.length >= 10 && haystack.includes(title)) score += 4;
+
+    if (score > 0 && (!best || score > best.score)) best = { id: job.id, score };
+  }
+
+  // 4 is "company named somewhere". Below that is a coincidence, not a match.
+  return best && best.score >= 4 ? best.id : null;
+}
+
+// ---------------------------------------------------------------------------
+// Replying
+// ---------------------------------------------------------------------------
+
+/**
+ * Should a reply be sent to this address at all?
+ *
+ * Automated mail comes from unmonitored mailboxes. Replying to one is at best
+ * ignored and at worst a hard bounce, and bounces cost sender reputation —
+ * which is the thing every later email depends on. So this is a hard gate,
+ * checked before anything is drafted.
+ */
+export function isReplyable(fromAddr?: string | null): boolean {
+  const a = (fromAddr || "").toLowerCase().trim();
+  if (!a.includes("@")) return false;
+  const local = a.split("@")[0];
+  if (/(^|[._-])(no-?reply|donotreply|do-not-reply|notifications?|automated|auto|mailer|bounce|postmaster|system|alerts?)([._-]|$)/.test(local)) {
+    return false;
+  }
+  if (/^(mailer-daemon|nobody)$/.test(local)) return false;
+  return true;
+}
+
+/** Which categories are worth answering, and whether a human should see it first. */
+export function replyPolicy(category: Category): "auto" | "draft" | "none" {
+  switch (category) {
+    // A fast, warm reply to a scheduling request measurably helps, and the
+    // content is low-risk — you are agreeing to talk.
+    case "interview": return "auto";
+    // Assessments and forms need you to actually do the thing; an auto-reply
+    // promising otherwise would be a lie. Acknowledge, but let it be seen.
+    case "action_needed": return "draft";
+    // Never auto-answer an offer. That is a negotiation.
+    case "offer": return "draft";
+    // Replying to a rejection or a receipt is noise.
+    case "rejection":
+    case "confirmation": return "none";
+    default: return "draft";
+  }
+}
+
+const REPLY_PROMPT = `Write a short email reply, as the candidate, to the message below.
+
+RULES
+- First person, as the candidate. Never mention being an AI.
+- Open by thanking them, once, briefly. Then get to the point.
+- {INTENT}
+- Use ONLY facts from the resume. Invent nothing — no dates, no availability
+  you were not given, no employers, no numbers.
+- Do not restate your whole background. They have the resume.
+- Four to six sentences. No bullet points, no markdown, no subject line, no
+  signature block — the signature is added separately.
+- No placeholders of any kind. Never write [Name], [Date] or [Company].
+- If a specific time is requested and none was given to you, say you are
+  broadly available and ask them to propose a time that suits them.
+
+Return ONLY the body of the reply.
+
+YOUR NAME: {NAME}
+COMPANY: {COMPANY}
+ROLE: {TITLE}
+
+THEIR EMAIL:
+Subject: {SUBJECT}
+{BODY}
+
+YOUR RESUME:
+{RESUME}`;
+
+const INTENT: Record<Category, string> = {
+  interview:
+    "Accept the conversation enthusiastically and make scheduling easy. If they offered times, say which work. If not, give a broad window and invite them to pick.",
+  action_needed:
+    "Confirm you have seen what is required and will complete it promptly. Ask only about a genuine blocker, if the email contains one.",
+  offer:
+    "Thank them warmly, say you are glad to receive it, and ask for the written details and a reasonable window to review. Do not accept, decline, or discuss numbers.",
+  other:
+    "Answer what was actually asked, briefly and helpfully.",
+  rejection: "Thank them briefly and ask to be considered for future openings.",
+  confirmation: "Acknowledge receipt briefly.",
+};
+
+/**
+ * Draft a reply. Returns null when no reply should be sent, so the caller
+ * cannot accidentally mail a no-reply address or answer a rejection.
+ */
+export async function draftReply(opts: {
+  email: { from_addr?: string | null; subject?: string | null; body?: string | null };
+  category: Category;
+  job?: { company?: string | null; title?: string | null } | null;
+  profile: { full_name?: string | null; resume_text?: string | null; phone?: string | null };
+  apiKey: string;
+  model?: string;
+}): Promise<string | null> {
+  const { email, category, job, profile, apiKey } = opts;
+  if (!apiKey) return null;
+  if (replyPolicy(category) === "none") return null;
+  if (!isReplyable(email.from_addr)) return null;
+
+  const prompt = REPLY_PROMPT
+    .replace("{INTENT}", INTENT[category])
+    .replace("{NAME}", profile.full_name || "")
+    .replace("{COMPANY}", job?.company || "the company")
+    .replace("{TITLE}", job?.title || "the role")
+    .replace("{SUBJECT}", email.subject || "")
+    .replace("{BODY}", (email.body || "").slice(0, 2500))
+    .replace("{RESUME}", (profile.resume_text || "").slice(0, 2500));
+
+  const model = opts.model || "gemini-2.0-flash";
+  let text: string;
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.5, maxOutputTokens: 500 },
+        }),
+      },
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+  } catch {
+    return null;
+  }
+  if (!text) return null;
+
+  let body = text
+    .replace(/^(here'?s?|here is|sure[,!]?|certainly[,!]?)[^\n]*\n+/i, "")
+    .replace(/^subject:.*\n+/i, "")
+    .replace(/\*\*/g, "")
+    .trim();
+
+  // A leftover placeholder means the model did not have a fact it needed.
+  // Sending "Dear [Hiring Manager]" is worse than sending nothing, and this
+  // is the one failure a human reader notices instantly.
+  if (/\[[A-Za-z][^\]]{1,30}\]/.test(body)) return null;
+  if (body.length < 40) return null;
+
+  const sig = [profile.full_name, profile.phone].filter(Boolean).join("\n");
+  return sig ? `${body}\n\n${sig}` : body;
+}
+```
+
+
+================================================================================
+  PART 3 — THE EDGE FUNCTION
+================================================================================
+
+Create a new Edge Function named exactly `email-ingest`.
+
+IMPORTANT: it must be deployed WITHOUT JWT verification. The caller is a
+script in the user's Google account, not a browser session, and it
+authenticates with a shared secret instead. In the Supabase dashboard this is
+Edge Functions -> email-ingest -> Details -> "Enforce JWT verification" OFF.
+If that is left on, every request returns 401 and the inbox stays empty with
+no visible error.
+
+```typescript
+// ============================================================================
+// email-ingest — the only door into the inbox.
+//
+// Three jobs, chosen by the request body:
+//   { messages: [...] }            store and classify new mail
+//   { action: "pending_replies" }  hand the bridge whatever is cleared to send
+//   { action: "reply_result" }     record that a reply went out, or did not
+//
+// Authenticated with a shared secret rather than a user session, because the
+// caller is a script in the user's Google account, not a browser.
+// ============================================================================
+
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import {
+  classifyEmail, matchJob, isReplyable, replyPolicy, draftReply,
+} from "../_shared/classify.ts";
+
+const cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "content-type, x-bridge-secret, authorization",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...cors, "Content-Type": "application/json" },
+  });
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+
+  const secret = Deno.env.get("BRIDGE_SECRET");
+  if (!secret) return json({ error: "BRIDGE_SECRET is not set on this project" }, 500);
+  if (req.headers.get("x-bridge-secret") !== secret) {
+    return json({ error: "unauthorized" }, 401);
+  }
+
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL")!,
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+  );
+
+  let payload: any;
+  try {
+    payload = await req.json();
+  } catch {
+    return json({ error: "body must be JSON" }, 400);
+  }
+
+  try {
+    if (payload.action === "pending_replies") return await pendingReplies(supabase);
+    if (payload.action === "reply_result") return await replyResult(supabase, payload.result);
+    return await ingest(supabase, payload.messages ?? []);
+  } catch (e) {
+    await supabase.from("email_sync").update({
+      last_run_at: new Date().toISOString(),
+      last_status: "error",
+      last_error: String((e as Error).message).slice(0, 500),
+    }).eq("id", 1);
+    return json({ error: String((e as Error).message) }, 500);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Inbound
+// ---------------------------------------------------------------------------
+
+async function ingest(supabase: any, messages: any[]) {
+  const stats = { received: messages.length, stored: 0, skipped: 0, drafted: 0, matched: 0 };
+
+  if (messages.length) {
+    const { data: profile } = await supabase.from("profile").select("*").limit(1).maybeSingle();
+
+    // Candidate jobs for matching. Only applications — nothing else could be
+    // receiving a reply — and newest first, because a company you applied to
+    // twice should resolve to the recent one.
+    const { data: jobs } = await supabase
+      .from("jobs")
+      .select("id, company, title, status")
+      .in("status", ["applied", "interview", "offer", "rejected", "needs_help"])
+      .order("applied_at", { ascending: false, nullsFirst: false })
+      .limit(1000);
+
+    const apiKey = Deno.env.get("GEMINI_API_KEY") ?? "";
+    const autoReply = profile?.auto_reply === true;
+
+    for (const m of messages) {
+      if (!m?.message_id) continue;
+
+      const verdict = classifyEmail(m.subject, m.body);
+      const jobId = matchJob(m, jobs ?? []);
+
+      // PRIVACY, and signal. The bridge reads the whole inbox because asking
+      // you to hand-label mail defeats the point. But personal email has no
+      // business in this database, so anything that neither matches an
+      // application nor looks like recruiting mail is dropped here and never
+      // stored. Your grocery receipts classify as "other" with no job match,
+      // and stop at this line.
+      if (!jobId && verdict.category === "other") {
+        stats.skipped++;
+        continue;
+      }
+      if (jobId) stats.matched++;
+
+      const job = (jobs ?? []).find((j: any) => j.id === jobId) ?? null;
+
+      let reply_draft: string | null = null;
+      let reply_state = "none";
+      const policy = replyPolicy(verdict.category);
+
+      if (policy !== "none" && isReplyable(m.from_addr) && apiKey) {
+        reply_draft = await draftReply({
+          email: m, category: verdict.category, job,
+          profile: profile ?? {}, apiKey,
+        });
+        if (reply_draft) {
+          // "auto" only takes effect when you have turned auto-reply on.
+          // Otherwise even an interview invitation waits to be read — which
+          // is the safe default for something that mails a stranger in your
+          // name.
+          reply_state = policy === "auto" && autoReply ? "approved" : "draft";
+          stats.drafted++;
+        }
+      }
+
+      const { error } = await supabase.from("emails").upsert({
+        message_id: m.message_id,
+        thread_id: m.thread_id ?? null,
+        from_addr: m.from_addr ?? null,
+        to_addr: m.to_addr ?? null,
+        subject: m.subject ?? null,
+        snippet: (m.body ?? "").replace(/\s+/g, " ").trim().slice(0, 300),
+        body: m.body ?? null,
+        received_at: m.received_at ?? new Date().toISOString(),
+        category: verdict.category,
+        confidence: verdict.confidence,
+        classify_why: verdict.why,
+        job_id: jobId,
+        direction: "in",
+        reply_draft,
+        reply_state,
+        // Deliberately not touching is_read: on a re-send of a message you
+        // have already read, marking it unread again would be maddening.
+      }, { onConflict: "message_id", ignoreDuplicates: false });
+
+      if (!error) stats.stored++;
+    }
+  }
+
+  const newest = messages
+    .map((m) => m?.received_at)
+    .filter(Boolean)
+    .sort()
+    .pop();
+
+  await supabase.from("email_sync").update({
+    last_run_at: new Date().toISOString(),
+    last_status: "ok",
+    last_error: null,
+    ...(newest ? { last_seen_at: newest } : {}),
+  }).eq("id", 1);
+
+  return json({ ok: true, ...stats });
+}
+
+// ---------------------------------------------------------------------------
+// Outbound
+// ---------------------------------------------------------------------------
+
+async function pendingReplies(supabase: any) {
+  const { data } = await supabase
+    .from("emails")
+    .select("id, message_id, reply_draft")
+    .eq("reply_state", "approved")
+    .not("reply_draft", "is", null)
+    .not("message_id", "is", null)
+    .order("received_at", { ascending: true })
+    .limit(20);   // consumer Gmail allows 100 recipients a day; stay well under
+
+  return json({ replies: data ?? [] });
+}
+
+async function replyResult(supabase: any, result: any) {
+  if (!result?.id) return json({ error: "result.id required" }, 400);
+
+  const sent = result.state === "sent";
+  await supabase.from("emails").update({
+    reply_state: sent ? "sent" : "failed",
+    replied_at: sent ? new Date().toISOString() : null,
+    reply_error: sent ? null : (result.error ?? "unknown error").slice(0, 500),
+  }).eq("id", result.id);
+
+  return json({ ok: true });
+}
+```
+
+SECRETS this function needs (Supabase -> Edge Functions -> Secrets):
+
+  BRIDGE_SECRET   any long random string. Generate one and show it to the
+                  user — they paste the same value into Apps Script.
+  GEMINI_API_KEY  the same key as before. Patch 2 put this on GitHub for the
+                  applier; the Edge Function needs its own copy here.
+
+If GEMINI_API_KEY is missing, everything still works except reply drafting.
+Classification is rule-based and needs no AI at all.
+
+
+================================================================================
+  PART 4 — THE GMAIL BRIDGE
+================================================================================
+
+Put this in the repository as `gmail-bridge/Code.gs` so it is version
+controlled, and surface it in the panel: Settings -> Email -> a read-only code
+block with a [ copy ] button, plus the setup steps from the header comment.
+
+The user does the install. Do not try to automate it.
+
+```javascript
+/**
+ * ============================================================================
+ * ApplyPilot Gmail bridge — Google Apps Script
+ *
+ * WHY THIS AND NOT AN EMAIL SERVICE:
+ *
+ * The usual way to get mail into an app is to buy a domain, point it at an
+ * email service, and receive webhooks. That costs money every year, and
+ * worse, mail from a brand-new domain lands in spam — so the replies you
+ * send would quietly stop arriving.
+ *
+ * This runs inside your own Google account instead. It reads the mailbox
+ * employers are already writing to, and sends replies from the same address
+ * that applied, in the same thread. Nothing to buy, nothing to warm up, and
+ * the deliverability of a ten-year-old Gmail account rather than a domain
+ * registered last week.
+ *
+ * Apps Script is free: 20,000 outbound requests and 90 minutes of runtime a
+ * day, against which this uses a few seconds every five minutes.
+ *
+ * SETUP — once, about three minutes:
+ *   1. script.google.com -> New project
+ *   2. Paste this whole file over whatever is there, and Save
+ *   3. Project Settings (gear, left side) -> Script Properties -> add:
+ *        SUPABASE_URL     https://<your-ref>.supabase.co
+ *        BRIDGE_SECRET    <the same value you set as a Supabase secret>
+ *   4. Back in the editor, pick `install` from the function dropdown and Run.
+ *      Google asks for permission to read and send your mail: that is this
+ *      script, running in your account. Approve it.
+ *   5. Done. It runs every five minutes from now on.
+ *
+ * To check on it: Executions, in the left sidebar.
+ * ============================================================================
+ */
+
+var PROPS = PropertiesService.getScriptProperties();
+
+/** How far back to look on the very first run. */
+var FIRST_RUN_DAYS = 7;
+
+/** Messages per run. A cap keeps one bad run from timing out mid-mailbox. */
+var MAX_PER_RUN = 60;
+
+// ---------------------------------------------------------------------------
+// Install
+// ---------------------------------------------------------------------------
+
+/** Run this once. Creates the five-minute trigger and does a first sync. */
+function install() {
+  requireConfig();
+
+  // Remove our own old triggers first, so running install twice does not
+  // leave two copies racing each other through the same mailbox.
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'sync') ScriptApp.deleteTrigger(t);
+  });
+
+  ScriptApp.newTrigger('sync').timeBased().everyMinutes(5).create();
+  Logger.log('Trigger installed. Running a first sync now.');
+  sync();
+}
+
+/** Run this to stop it. */
+function uninstall() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'sync') ScriptApp.deleteTrigger(t);
+  });
+  Logger.log('Stopped.');
+}
+
+function requireConfig() {
+  var url = PROPS.getProperty('SUPABASE_URL');
+  var secret = PROPS.getProperty('BRIDGE_SECRET');
+  if (!url || !secret) {
+    throw new Error(
+      'Missing configuration. Project Settings -> Script Properties needs ' +
+      'SUPABASE_URL and BRIDGE_SECRET.');
+  }
+  return { url: url.replace(/\/+$/, ''), secret: secret };
+}
+
+// ---------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------
+
+function sync() {
+  var cfg = requireConfig();
+
+  // Apps Script can overlap runs if one is slow. Two runs reading the same
+  // window would send the same reply twice, which is the one mistake here
+  // that a human on the other end actually sees.
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    Logger.log('Another run is in progress; skipping.');
+    return;
+  }
+
+  try {
+    var pushed = pushInbound(cfg);
+    var sent = sendApprovedReplies(cfg);
+    Logger.log('Sent ' + pushed + ' message(s) to the panel, posted ' + sent + ' reply/replies.');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound
+// ---------------------------------------------------------------------------
+
+function pushInbound(cfg) {
+  var cursor = Number(PROPS.getProperty('LAST_SEEN_MS') || 0);
+  if (!cursor) {
+    cursor = Date.now() - FIRST_RUN_DAYS * 86400000;
+  }
+
+  // Gmail's `after:` takes whole seconds and is inclusive, so step back a
+  // minute and let the database reject the duplicates. Overlapping is safe —
+  // message_id is unique — and a gap is not, because a missed interview
+  // invitation is invisible.
+  var afterSec = Math.floor((cursor - 60000) / 1000);
+  var query = 'in:inbox -in:chats after:' + afterSec;
+
+  var threads = GmailApp.search(query, 0, 100);
+  var batch = [];
+  var newest = cursor;
+
+  for (var i = 0; i < threads.length && batch.length < MAX_PER_RUN; i++) {
+    var messages = threads[i].getMessages();
+    for (var j = 0; j < messages.length && batch.length < MAX_PER_RUN; j++) {
+      var m = messages[j];
+      var when = m.getDate().getTime();
+      if (when <= cursor - 60000) continue;
+      if (when > newest) newest = when;
+
+      // Skip our own replies coming back around in the same thread.
+      var from = m.getFrom();
+      if (from.indexOf(Session.getActiveUser().getEmail()) !== -1) continue;
+
+      batch.push({
+        message_id: m.getId(),
+        thread_id: threads[i].getId(),
+        from_addr: parseAddress(from),
+        to_addr: parseAddress(m.getTo()),
+        subject: m.getSubject(),
+        // 20k is generous for a recruiting email and keeps a newsletter with
+        // an enormous HTML footer from blowing the request size.
+        body: m.getPlainBody().slice(0, 20000),
+        received_at: m.getDate().toISOString()
+      });
+    }
+  }
+
+  if (!batch.length) {
+    post(cfg, '/functions/v1/email-ingest', { messages: [], heartbeat: true });
+    return 0;
+  }
+
+  var res = post(cfg, '/functions/v1/email-ingest', { messages: batch });
+  if (res.code >= 200 && res.code < 300) {
+    // Only advance the cursor once the panel has the messages. If the request
+    // failed, the next run re-reads the same window rather than skipping it.
+    PROPS.setProperty('LAST_SEEN_MS', String(newest));
+  } else {
+    throw new Error('email-ingest returned ' + res.code + ': ' + res.body.slice(0, 300));
+  }
+  return batch.length;
+}
+
+/** "Sarah Chen <sarah@target.com>" -> "sarah@target.com" */
+function parseAddress(raw) {
+  if (!raw) return '';
+  var m = String(raw).match(/<([^>]+)>/);
+  return (m ? m[1] : String(raw)).trim().toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// Outbound
+// ---------------------------------------------------------------------------
+
+function sendApprovedReplies(cfg) {
+  var res = post(cfg, '/functions/v1/email-ingest', { action: 'pending_replies' });
+  if (res.code < 200 || res.code >= 300) return 0;
+
+  var pending;
+  try {
+    pending = JSON.parse(res.body).replies || [];
+  } catch (e) {
+    return 0;
+  }
+
+  var sent = 0;
+  for (var i = 0; i < pending.length; i++) {
+    var r = pending[i];
+    var outcome = { id: r.id };
+    try {
+      // Replying to the message, rather than composing a new one, keeps it in
+      // the same thread — which is how the recruiter's own inbox groups it,
+      // and how their ATS ties it back to your application.
+      var msg = GmailApp.getMessageById(r.message_id);
+      if (!msg) throw new Error('message no longer in mailbox');
+      msg.reply(r.reply_draft);
+      outcome.state = 'sent';
+      sent++;
+    } catch (e) {
+      outcome.state = 'failed';
+      outcome.error = String(e.message || e).slice(0, 300);
+    }
+    post(cfg, '/functions/v1/email-ingest', { action: 'reply_result', result: outcome });
+  }
+  return sent;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+function post(cfg, path, payload) {
+  var res = UrlFetchApp.fetch(cfg.url + path, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'x-bridge-secret': cfg.secret },
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+  return { code: res.getResponseCode(), body: res.getContentText() };
+}
+
+// ---------------------------------------------------------------------------
+// Troubleshooting
+// ---------------------------------------------------------------------------
+
+/** Run this if something looks wrong. It changes nothing. */
+function selfTest() {
+  var cfg = requireConfig();
+  Logger.log('Supabase URL: ' + cfg.url);
+  Logger.log('Secret length: ' + cfg.secret.length);
+  Logger.log('Mailbox: ' + Session.getActiveUser().getEmail());
+  Logger.log('Cursor: ' + (PROPS.getProperty('LAST_SEEN_MS')
+    ? new Date(Number(PROPS.getProperty('LAST_SEEN_MS'))).toISOString()
+    : 'not set (first run will look back ' + FIRST_RUN_DAYS + ' days)'));
+  var res = post(cfg, '/functions/v1/email-ingest', { messages: [], heartbeat: true });
+  Logger.log('email-ingest responded ' + res.code + ': ' + res.body.slice(0, 300));
+  Logger.log('Triggers installed: ' + ScriptApp.getProjectTriggers()
+    .filter(function (t) { return t.getHandlerFunction() === 'sync'; }).length);
+}
+
+/** Forget the cursor and re-read the last week. Safe: duplicates are ignored. */
+function resetCursor() {
+  PROPS.deleteProperty('LAST_SEEN_MS');
+  Logger.log('Cursor cleared. The next run looks back ' + FIRST_RUN_DAYS + ' days.');
+}
+```
+
+
+================================================================================
+  PART 5 — UI
+================================================================================
+
+5a. NEW SCREEN: INBOX
+
+   Same terminal treatment as the rest of the panel. Reads `v_inbox`.
+
+   Header row of counts from `v_email_stats`, as filter chips:
+     [ all ] [ interview N ] [ offer N ] [ action needed N ]
+     [ rejection N ] [ confirmation N ] [ other N ]
+
+   Order the chips exactly like that. Interviews and offers first, because
+   they are what the user opens the panel to find.
+
+   Each row:  received_at · from_addr · subject
+              a dim line beneath: the matched job as "company — title",
+              or "unmatched" when job_id is null
+              distance from the category colour already used elsewhere
+
+   Expanding a row shows the body, and if there is a reply_draft:
+     an editable textarea containing the draft
+     [ send ]     -> set reply_state = 'approved'
+     [ discard ]  -> set reply_state = 'none', clear reply_draft
+     [ rewrite ]  -> clear reply_draft so the next sync redrafts it
+
+   The bridge picks up 'approved' within five minutes and sends it in-thread.
+   Show the state plainly on the row: drafted / queued to send / sent HH:MM /
+   failed. On 'failed', show reply_error — a silent failure here means the
+   user believes they answered a recruiter when they did not.
+
+   Mark is_read = true when a row is expanded.
+
+5b. THE NUMBER THAT MATTERS: THE CONFIRMATION GAP
+
+   On the Dashboard, add a card:
+
+     applications sent       {applications_sent}
+     confirmed by employer   {applications_confirmed}
+
+   and when confirmed is under 70% of sent, show it in the warning colour
+   with: "{n} applications have no confirmation email. The applier may be
+   reporting submissions that did not land."
+
+   This is the most valuable number in the entire system and it is worth
+   understanding why. Every other figure in the panel is the applier's own
+   report of its own behaviour — it says it applied, so the panel says
+   applied. A confirmation email is the employer independently saying the
+   application arrived. If the applier claims 40 and 12 receipts come back,
+   the applier is broken, and nothing else in the system can tell you that.
+
+   Do not hide this card when the numbers look good.
+
+5c. SETTINGS -> EMAIL (new section)
+
+   contact_email      text. "the address that goes on applications"
+                      Helper: "employers reply here. it must be the mailbox
+                      the Gmail bridge reads."
+                      Default it to the account's login email, but keep it a
+                      separate field — changing where employers write to you
+                      should not change how you log in.
+
+   auto_reply         toggle, default OFF.
+                      "send replies to interview requests without showing me
+                      first"
+                      Helper: "off: drafts wait in the inbox. on: a reply to
+                      a scheduling request goes out within five minutes.
+                      offers and assessments always wait, whatever this is
+                      set to."
+
+   BRIDGE STATUS, from `email_sync`:
+     last_run_at  -> "last sync: 2 minutes ago" / red "no sync in 25 minutes"
+     last_status / last_error
+     seen_count
+   Green when last_run_at is under 15 minutes old, red otherwise. A bridge
+   that has quietly stopped looks exactly like an empty inbox, and this is
+   the only thing that distinguishes them.
+
+   Below that, the setup block from Part 4.
+
+5d. DASHBOARD + NAV
+
+   Add "INBOX" to the nav with an unread badge from `v_email_stats.unread`.
+   On the dashboard, put interview and offer counts beside the existing
+   stats — those two numbers are the actual goal of the whole system.
+
+
+================================================================================
+  WHAT NOT TO CHANGE
+================================================================================
+
+Two things in classify.ts will look like bugs. They are both load-bearing and
+there are tests behind them.
+
+1. Rejection is tested before interview, and confirmation is tested last.
+   Rejection templates say "we have decided not to move your application
+   forward to the interview stage". Checking for "interview" first files that
+   as good news — the worst error this system can make, because the panel
+   then shows an interview the user does not have. Separately, "Thank you for
+   your interest in Target" is the standard subject line on BOTH a receipt
+   and a rejection, so confirmation is never decided from the subject alone.
+
+2. Interview and offer rules skip hypothetical sentences. The standard
+   receipt ends "if your qualifications match our needs we will contact you
+   to schedule an interview" — which promises an interview and is a receipt.
+   The markers are about SELECTION rather than any "if", because "if you are
+   available Thursday, let's schedule a call" is a genuine interview request.
+
+Also: emails that match no application AND classify as "other" are dropped
+and never stored. The bridge reads the whole inbox because asking the user to
+hand-label mail defeats the purpose, so this line is what keeps their
+personal email out of the database. Do not remove it to "avoid losing data".
+
+
+================================================================================
+  WHEN YOU ARE DONE
+================================================================================
+
+Report per part: ALREADY DONE / FIXED / CREATED.
+
+Then give the user, in one block they can act on:
+  - the BRIDGE_SECRET you generated
+  - their SUPABASE_URL
+  - confirmation that email-ingest is deployed with JWT verification OFF
+  - confirmation that GEMINI_API_KEY is set as an Edge Function secret
+
+Two things that look like failures but are not:
+  - Rows with "unmatched" under them. Expected: matching is deliberately
+    conservative, and leaving an email unattached is better than attaching a
+    rejection to the wrong job.
+  - A near-empty inbox for the first few hours. Employer replies take a day
+    or more. The bridge status in Settings is how to tell "working, nothing
+    yet" from "broken".
