@@ -1,0 +1,928 @@
+================================================================================
+  APPLYPILOT — PATCH 2
+  Career portals, distance filtering, and automatic answers.
+  Attach this to Lovable. Do not rebuild anything.
+================================================================================
+
+READ FIRST
+
+This is an ADDITION to the working app, not a rebuild. Everything that exists
+keeps working. Four changes:
+
+  1. Reach any large employer's careers portal, not just job boards
+  2. Filter by real distance from home, in miles
+  3. Write the open-ended answers automatically ("why do you want to work here")
+  4. Accept a real resume file instead of only pasted text
+
+Work through the parts in order. Each one is independent — if one fails, say
+so and carry on with the others rather than abandoning the patch.
+
+
+--------------------------------------------------------------------------------
+  WHY PART 1 MATTERS (so you implement it rather than something adjacent)
+--------------------------------------------------------------------------------
+
+Large employers do not build their own application systems. Target, BlackRock,
+Walmart, Nvidia, Salesforce and several thousand others rent Workday and brand
+it as their own careers site. The same is true of Greenhouse, Lever, Ashby,
+Workable and SmartRecruiters at smaller companies.
+
+So "apply through hundreds of company careers portals" does not mean writing
+hundreds of scrapers. It means supporting six APIs and letting the user paste
+a careers URL. The parser works out which system is behind it.
+
+Do NOT attempt to scrape company careers pages with a headless browser at
+discovery time. It is slow, fragile, and unnecessary.
+
+
+================================================================================
+  PART 1 — DATABASE
+================================================================================
+
+Run this migration. It is idempotent and only adds.
+
+```sql
+-- ============================================================================
+-- PATCH 2 — career portals, distance filtering, AI answers
+-- Idempotent. Safe to run on the existing database.
+-- ============================================================================
+
+-- ---------------------------------------------------------------------------
+-- companies: support Workday and other portals, not just board tokens
+-- ---------------------------------------------------------------------------
+alter table companies add column if not exists pod text;         -- workday: "wd5"
+alter table companies add column if not exists site text;        -- workday site id
+alter table companies add column if not exists careers_url text; -- what the user pasted
+alter table companies add column if not exists last_error text;
+
+-- The old check constraint only allowed a few ATS values.
+alter table companies drop constraint if exists companies_ats_check;
+alter table companies add constraint companies_ats_check
+  check (ats in ('greenhouse','lever','ashby','workable','smartrecruiters','workday'));
+
+-- Workday needs tenant+site to be unique together, not just the token.
+alter table companies drop constraint if exists companies_ats_token_key;
+create unique index if not exists companies_unique_target
+  on companies (ats, token, coalesce(site, ''));
+
+-- ---------------------------------------------------------------------------
+-- distance filtering
+-- ---------------------------------------------------------------------------
+alter table profile add column if not exists home_city text;
+alter table profile add column if not exists home_lat double precision;
+alter table profile add column if not exists home_lon double precision;
+
+alter table search_config add column if not exists radius_miles int default 40;
+alter table search_config add column if not exists include_remote boolean default true;
+alter table search_config add column if not exists include_unknown_location boolean default true;
+
+alter table jobs add column if not exists lat double precision;
+alter table jobs add column if not exists lon double precision;
+alter table jobs add column if not exists distance_miles int;
+
+create index if not exists idx_jobs_distance on jobs(distance_miles);
+
+-- Geocoding results, cached forever. Job locations repeat heavily — thousands
+-- of postings resolve to a few hundred towns — so this turns a rate-limited
+-- lookup into a handful of calls per run. Misses are cached too, so an
+-- unparseable location is not retried every single run.
+create table if not exists geo_cache (
+  place      text primary key,
+  lat        double precision,
+  lon        double precision,
+  found      boolean default false,
+  created_at timestamptz default now()
+);
+
+-- ---------------------------------------------------------------------------
+-- answers: distinguish reusable answers from employer-specific ones
+-- ---------------------------------------------------------------------------
+-- Without this, the answer written for "Why do you want to work at Target?"
+-- gets reused on a JPMorgan application. One wrong paragraph like that is
+-- worse than a hundred blank fields, because a human sees it immediately.
+alter table answers add column if not exists reusable boolean default true;
+alter table answers add column if not exists generated boolean default false;
+
+-- ---------------------------------------------------------------------------
+-- RLS for the new table
+-- ---------------------------------------------------------------------------
+alter table geo_cache enable row level security;
+drop policy if exists owner_all on geo_cache;
+create policy owner_all on geo_cache for all to authenticated using (true) with check (true);
+
+-- ---------------------------------------------------------------------------
+-- Stats view gains a distance breakdown
+-- ---------------------------------------------------------------------------
+create or replace view v_stats as
+select
+  count(*)                                                   as total,
+  count(*) filter (where status = 'new')                     as new,
+  count(*) filter (where status = 'review')                  as review,
+  count(*) filter (where status = 'queued')                  as queued,
+  count(*) filter (where status = 'applied')                 as applied,
+  count(*) filter (where status = 'needs_help')              as needs_help,
+  count(*) filter (where status = 'interview')               as interviews,
+  count(*) filter (where status = 'offer')                   as offers,
+  count(*) filter (where status = 'rejected')                as rejected,
+  count(*) filter (where applied_at::date = current_date)    as applied_today,
+  count(*) filter (where confirm_state = 'confirmed')        as confirmed,
+  count(*) filter (where remote)                             as remote_jobs,
+  count(*) filter (where distance_miles is not null
+                     and distance_miles <= 25)               as within_25mi,
+  count(*) filter (where distance_miles is not null
+                     and distance_miles <= 40)               as within_40mi
+from jobs;
+```
+
+
+================================================================================
+  PART 2 — SHARED CODE FOR THE EDGE FUNCTIONS
+================================================================================
+
+Add these as shared modules the Edge Functions import (a `_shared` folder
+alongside the functions). If importing between functions is awkward in this
+setup, inline both files into the `discover` function instead — either works.
+
+--------------------------------------------------------------------------------
+  2a.  _shared/careers.ts
+       Detects which ATS a careers URL belongs to, and does distance math.
+--------------------------------------------------------------------------------
+
+```typescript
+// ============================================================================
+// careers.ts — turn any employer careers URL into something we can pull from.
+//
+// The point of this file: you should be able to find a company you want to
+// work for, copy the URL of its careers page, paste it in, and have the
+// system start pulling its openings. No registry to maintain, no site ids to
+// look up, no guessing.
+//
+// Large employers almost never build their own application system. They rent
+// one and brand it. So "Target's careers portal" is a Workday tenant,
+// "Stripe's" is a Greenhouse board, and so on. Detecting which one a URL
+// belongs to is the whole job.
+// ============================================================================
+
+export type AtsTarget = {
+  ats: "workday" | "greenhouse" | "lever" | "ashby" | "workable" | "smartrecruiters";
+  token: string;          // board token, or workday tenant
+  site?: string;          // workday site id
+  pod?: string;           // workday pod, e.g. "wd5"
+  name?: string;
+};
+
+/**
+ * Detect the ATS behind a careers URL and extract what the API needs.
+ * Returns null when the URL is not a recognized ATS — a company homepage,
+ * a LinkedIn listing, or anything else we cannot pull from.
+ */
+export function parseCareersUrl(input: string, name?: string): AtsTarget | null {
+  if (!input) return null;
+  let raw = input.trim();
+  if (!/^https?:\/\//i.test(raw)) raw = `https://${raw}`;
+
+  let u: URL;
+  try { u = new URL(raw); } catch { return null; }
+
+  const host = u.hostname.toLowerCase();
+  const seg = u.pathname.split("/").filter(Boolean);
+  const notLocale = (s: string) => !/^[a-z]{2}-[A-Z]{2}$/i.test(s);
+
+  // --- Workday: {tenant}.wd{N}.myworkdayjobs.com/{locale}/{site} ---
+  const wd = host.match(/^([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com$/);
+  if (wd) {
+    const site = seg.find(notLocale);
+    if (!site) return null;
+    return { ats: "workday", token: wd[1], pod: wd[2], site, name };
+  }
+
+  // --- Greenhouse: boards.greenhouse.io/{token} or job-boards.greenhouse.io/{token} ---
+  if (host.endsWith("greenhouse.io")) {
+    const token = seg.find(notLocale);
+    if (!token || token === "embed") return null;
+    return { ats: "greenhouse", token, name };
+  }
+
+  // --- Lever: jobs.lever.co/{token} ---
+  if (host.endsWith("lever.co")) {
+    const token = seg[0];
+    if (!token) return null;
+    return { ats: "lever", token, name };
+  }
+
+  // --- Ashby: jobs.ashbyhq.com/{token} ---
+  if (host.endsWith("ashbyhq.com")) {
+    const token = seg[0];
+    if (!token) return null;
+    return { ats: "ashby", token, name };
+  }
+
+  // --- Workable: apply.workable.com/{token} or {token}.workable.com ---
+  if (host.endsWith("workable.com")) {
+    const sub = host.replace(".workable.com", "");
+    if (sub && sub !== "apply" && sub !== "www") {
+      return { ats: "workable", token: sub, name };
+    }
+    const token = seg.find((s) => notLocale(s) && s !== "j");
+    if (!token) return null;
+    return { ats: "workable", token, name };
+  }
+
+  // --- SmartRecruiters: careers.smartrecruiters.com/{token} ---
+  if (host.endsWith("smartrecruiters.com")) {
+    const token = seg[0];
+    if (!token) return null;
+    return { ats: "smartrecruiters", token, name };
+  }
+
+  return null;
+}
+
+/**
+ * What to tell someone whose URL we could not use.
+ *
+ * A company homepage is the common case, and "invalid URL" is useless advice
+ * there — the fix is to click through to the actual job listings page, which
+ * is where the ATS hostname appears.
+ */
+export function explainUnrecognized(input: string): string {
+  const lower = (input || "").toLowerCase();
+  if (lower.includes("linkedin.com")) {
+    return "That is a LinkedIn listing. Open the company's own careers page " +
+           "instead — the apply button on LinkedIn usually leads there.";
+  }
+  if (lower.includes("indeed.com") || lower.includes("ziprecruiter")) {
+    return "That is a job board listing, not the employer's own portal. " +
+           "Follow it through to the company's careers site and use that URL.";
+  }
+  if (/^https?:\/\/(www\.)?[a-z0-9-]+\.(com|org|net)\/?$/i.test(input.trim())) {
+    return "That is the company homepage. Click through to its jobs or " +
+           "careers page, then copy the URL once you can see job listings.";
+  }
+  return "Not a recognized careers portal. Supported: Workday, Greenhouse, " +
+         "Lever, Ashby, Workable and SmartRecruiters — which covers most " +
+         "large employers. Open the company's job listings page and copy " +
+         "that URL; the portal name appears in the address.";
+}
+
+// ---------------------------------------------------------------------------
+// Distance
+// ---------------------------------------------------------------------------
+
+/** Great-circle distance in miles. */
+export function milesBetween(
+  lat1: number, lon1: number, lat2: number, lon2: number,
+): number {
+  const R = 3958.8;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+/**
+ * Geocode a place name, caching every result forever.
+ *
+ * Uses OpenStreetMap's Nominatim, which is free but asks for at most one
+ * request per second and a real contact header. Job locations repeat heavily
+ * — thousands of postings resolve to a few hundred towns — so the cache turns
+ * this from a bottleneck into a handful of lookups per run.
+ */
+export async function geocode(
+  supabase: any, place: string,
+): Promise<{ lat: number; lon: number } | null> {
+  const key = place.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!key) return null;
+
+  const { data: hit } = await supabase
+    .from("geo_cache").select("lat,lon,found").eq("place", key).maybeSingle();
+  if (hit) return hit.found ? { lat: hit.lat, lon: hit.lon } : null;
+
+  let result: { lat: number; lon: number } | null = null;
+  try {
+    const url = new URL("https://nominatim.openstreetmap.org/search");
+    url.searchParams.set("q", place);
+    url.searchParams.set("format", "json");
+    url.searchParams.set("limit", "1");
+
+    const res = await fetch(url.toString(), {
+      headers: {
+        "User-Agent": "ApplyPilot/1.0 (personal job search tool)",
+        Accept: "application/json",
+      },
+    });
+    if (res.ok) {
+      const arr = await res.json();
+      if (Array.isArray(arr) && arr[0]?.lat && arr[0]?.lon) {
+        result = { lat: parseFloat(arr[0].lat), lon: parseFloat(arr[0].lon) };
+      }
+    }
+  } catch { /* cache the miss below so we do not retry it every run */ }
+
+  // Cache misses too — an unparseable location string stays unparseable, and
+  // re-querying it every run would waste the rate limit on nothing.
+  await supabase.from("geo_cache").upsert({
+    place: key,
+    lat: result?.lat ?? null,
+    lon: result?.lon ?? null,
+    found: !!result,
+  }, { onConflict: "place" });
+
+  await new Promise((r) => setTimeout(r, 1100));   // Nominatim: 1 req/sec
+  return result;
+}
+
+/**
+ * Pull a geocodable place out of a messy job location string.
+ *
+ * ATS location fields look like "Freehold, NJ, United States",
+ * "US-NJ-Freehold", "Multiple Locations", "Remote - US". Feeding the raw
+ * string to a geocoder mostly fails; this keeps the part that resolves.
+ */
+export function cleanLocation(raw?: string | null): string | null {
+  if (!raw) return null;
+  let s = raw.trim();
+  if (!s || /^(remote|anywhere|multiple locations|various)/i.test(s)) return null;
+
+  s = s.replace(/\s*\(.*?\)\s*/g, " ")            // drop parentheticals
+       .replace(/\b(remote|hybrid|on-?site|flexible)\b/gi, " ")
+       .replace(/\s*[-–—]\s*/g, ", ")
+       .replace(/\s{2,}/g, " ")
+       .trim()
+       .replace(/^,|,$/g, "")
+       .trim();
+
+  // "US, NJ, Freehold" -> "Freehold, NJ" reads better to a geocoder
+  const parts = s.split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length >= 2 && /^(us|usa|united states)$/i.test(parts[0])) {
+    parts.shift();
+    if (parts.length >= 2) return `${parts[parts.length - 1]}, ${parts[0]}`;
+  }
+  return parts.join(", ") || null;
+}
+```
+
+--------------------------------------------------------------------------------
+  2b.  _shared/workday.ts
+       Pulls postings from a Workday tenant.
+--------------------------------------------------------------------------------
+
+```typescript
+// ============================================================================
+// workday.ts — reaches the careers portals of most large employers.
+//
+// Target, BlackRock, Salesforce, Nvidia, Walmart, Dell and several thousand
+// other large companies do not have bespoke careers sites: they run Workday
+// under their own branding. Workday exposes the same JSON search API on every
+// tenant, so one fetcher reaches all of them.
+//
+//   POST https://{tenant}.wd{N}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs
+//   body { appliedFacets: {}, limit, offset, searchText }
+//
+// The hard part is not the API, it is knowing each employer's tenant and site
+// id. Those are both in the URL of the company's careers page, so rather than
+// maintaining a hand-written registry that silently rots when a company
+// changes its site id, the user pastes the careers URL and parseWorkdayUrl
+// extracts them.
+// ============================================================================
+
+export type WorkdayTarget = {
+  tenant: string;   // e.g. "target"
+  pod: string;      // e.g. "wd5"
+  site: string;     // e.g. "targetcareers"
+  name?: string;
+};
+
+/**
+ * Turn any Workday careers URL into the three values the API needs.
+ *
+ * Accepts the shapes a person actually copies out of the address bar:
+ *   https://target.wd5.myworkdayjobs.com/en-US/targetcareers
+ *   https://target.wd5.myworkdayjobs.com/targetcareers/job/Minneapolis/...
+ *   target.wd5.myworkdayjobs.com/en-US/targetcareers/
+ */
+export function parseWorkdayUrl(input: string): WorkdayTarget | null {
+  if (!input) return null;
+  let url = input.trim();
+  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+
+  // {tenant}.wd{N}.myworkdayjobs.com — some tenants add a region prefix
+  const host = parsed.hostname.toLowerCase();
+  const hostMatch = host.match(/^([a-z0-9-]+)\.(wd\d+)\.myworkdayjobs\.com$/);
+  if (!hostMatch) return null;
+  const [, tenant, pod] = hostMatch;
+
+  // The site id is the first path segment that is not a locale.
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  const site = segments.find((s) => !/^[a-z]{2}-[A-Z]{2}$/i.test(s));
+  if (!site) return null;
+
+  return { tenant, pod, site };
+}
+
+/** Build the public URL a human (and the applier) opens for one posting. */
+function jobUrl(t: WorkdayTarget, externalPath: string): string {
+  const path = externalPath.startsWith("/") ? externalPath : `/${externalPath}`;
+  return `https://${t.tenant}.${t.pod}.myworkdayjobs.com/en-US/${t.site}${path}`;
+}
+
+const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
+           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+async function searchPage(
+  t: WorkdayTarget, searchText: string, offset: number, limit: number,
+): Promise<{ total: number; postings: any[] }> {
+  const endpoint =
+    `https://${t.tenant}.${t.pod}.myworkdayjobs.com/wday/cxs/${t.tenant}/${t.site}/jobs`;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20_000);
+  try {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "User-Agent": UA,
+        Origin: `https://${t.tenant}.${t.pod}.myworkdayjobs.com`,
+        Referer: `https://${t.tenant}.${t.pod}.myworkdayjobs.com/en-US/${t.site}`,
+      },
+      body: JSON.stringify({ appliedFacets: {}, limit, offset, searchText }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return { total: data.total ?? 0, postings: data.jobPostings ?? [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetch postings for one employer, for each search term.
+ *
+ * Workday paginates 20 at a time and large employers have thousands of
+ * openings, so this caps pages per term. Searching by term rather than
+ * pulling everything keeps the result relevant and the run short.
+ */
+export async function fetchWorkday(
+  t: WorkdayTarget,
+  searchTerms: string[],
+  opts: { maxPagesPerTerm?: number; pageSize?: number } = {},
+): Promise<any[]> {
+  const pageSize = opts.pageSize ?? 20;
+  const maxPages = opts.maxPagesPerTerm ?? 3;     // 60 postings per term
+  const seen = new Set<string>();
+  const out: any[] = [];
+
+  for (const term of (searchTerms.length ? searchTerms : [""])) {
+    for (let page = 0; page < maxPages; page++) {
+      let result;
+      try {
+        result = await searchPage(t, term, page * pageSize, pageSize);
+      } catch {
+        break;    // this term failed; try the next rather than aborting the employer
+      }
+
+      for (const p of result.postings) {
+        const path = p.externalPath ?? "";
+        if (!path || seen.has(path)) continue;
+        seen.add(path);
+
+        // bulletFields usually carries the requisition id; locationsText is
+        // the human-readable location string shown on the card.
+        out.push({
+          url: jobUrl(t, path),
+          apply_url: jobUrl(t, path),
+          title: p.title,
+          company: t.name ?? t.tenant,
+          location: p.locationsText ?? null,
+          remote: /remote|work from home|virtual/i.test(p.locationsText ?? ""),
+          // Workday's search response has no description; the applier reads
+          // the posting page itself, and the scorer works from the title and
+          // location until then.
+          description: null,
+          source: "workday",
+          ats: "workday",
+          posted_at: null,
+        });
+      }
+
+      if ((page + 1) * pageSize >= result.total) break;
+      await new Promise((r) => setTimeout(r, 400));   // be polite
+    }
+  }
+
+  return out;
+}
+```
+
+
+================================================================================
+  PART 3 — CHANGES TO THE `discover` FUNCTION
+================================================================================
+
+Three changes. Keep everything else as it is.
+
+3a. HANDLE WORKDAY COMPANIES
+
+   The company loop currently dispatches on `ats` to greenhouse / lever /
+   ashby / workable. Add a workday branch that calls `fetchWorkday` from
+   _shared/workday.ts, passing the search terms from `search_config.titles`:
+
+     if (company.ats === "workday") {
+       jobs = await fetchWorkday(
+         { tenant: company.token, pod: company.pod, site: company.site,
+           name: company.name },
+         cfg.titles ?? [],
+       );
+     }
+
+   Workday's search response carries no job description. That is expected —
+   the scorer works from title and location, and the applier reads the posting
+   page itself. Do not try to fetch each description during discovery; with
+   thousands of postings it would blow the function's time limit.
+
+3b. GEOCODE AND MEASURE DISTANCE
+
+   After filtering and before inserting, for each job:
+
+     - if the job is remote, leave lat/lon/distance_miles null
+     - otherwise `cleanLocation(job.location)`, then `geocode(supabase, place)`
+     - if both the job and `profile.home_lat/home_lon` resolve, compute
+       `milesBetween(...)` and store it in `distance_miles`
+
+   Geocoding is rate limited to one request per second, so do it only for
+   jobs that passed every other filter. The cache makes repeat runs fast.
+
+3c. FILTER BY DISTANCE
+
+   After computing distance, drop a job when ALL of these are true:
+     - `search_config.radius_miles` is set and greater than 0
+     - the job is not remote, or `include_remote` is false
+     - `distance_miles` is known and greater than `radius_miles`
+
+   A job whose location could not be geocoded is KEPT when
+   `include_unknown_location` is true (the default). Many postings say
+   "Multiple Locations" or nothing useful, and discarding them silently
+   throws away real jobs.
+
+   Record the reason in `skip_reason` as e.g. "72 mi away (limit 40)" so the
+   Blocked Jobs view can be audited.
+
+3d. GEOCODE HOME ONCE
+
+   If `profile.home_lat` is null but `profile.city` and `profile.state` are
+   set, geocode "{city}, {state}" once and store it on the profile. Do this
+   at the start of the run, before the job loop.
+
+
+================================================================================
+  PART 4 — AUTOMATIC ANSWERS TO OPEN-ENDED QUESTIONS
+================================================================================
+
+Add this file to the repository root, beside apply.mjs.
+
+--------------------------------------------------------------------------------
+  4a.  answers.mjs
+--------------------------------------------------------------------------------
+
+```javascript
+// ============================================================================
+// answers.mjs — writes the open-ended answers, so you never get asked.
+//
+// "Why do you want to work at Target?" and "Why are you a good fit for this
+// specific role?" are the questions that stall an automated application.
+// They cannot be answered from a profile field, and a canned paragraph reads
+// like one.
+//
+// THE TRAP THIS FILE EXISTS TO AVOID:
+//
+// The obvious implementation caches every generated answer and reuses it on
+// the next form with a similar question. That quietly puts the Target answer
+// on a JPMorgan application — "I have long admired Target's commitment to..."
+// submitted to a bank. One wrong paragraph like that is worse than a hundred
+// blank fields, because it is visible to a human and unmistakable.
+//
+// So answers are classified before anything is stored: generic ones are
+// cached and reused, employer-specific ones are generated fresh every time
+// and never saved.
+// ============================================================================
+
+const MODEL = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+
+/**
+ * Does this question's answer depend on WHICH company is asking?
+ *
+ * Erring toward "yes" only costs an extra model call. Erring toward "no"
+ * sends the wrong company's name to an employer.
+ */
+export function isEmployerSpecific(question, company) {
+  const q = (question || "").toLowerCase();
+
+  if (company) {
+    const words = company.toLowerCase()
+      .replace(/\b(inc|llc|ltd|corp|corporation|company|co|group|holdings)\b/g, "")
+      .split(/[^a-z0-9]+/).filter((w) => w.length > 2);
+    if (words.some((w) => q.includes(w))) return true;
+  }
+
+  // Phrases that point at the employer asking, rather than at the candidate.
+  // Matched as regex so an adjective can sit in the middle: "this role" has
+  // to catch "this specific role" and "this particular position" too, which
+  // plain substring matching misses.
+  const pointsAtEmployer = [
+    /\bthis\s+(?:\w+\s+){0,2}(role|position|job|team|company|opportunity|organi[sz]ation|firm)\b/,
+    /\bour\s+(?:\w+\s+){0,2}(company|team|mission|values|culture|organi[sz]ation|firm)\b/,
+    /\bwork(?:ing)?\s+(?:here|for us|with us)\b/,
+    /\bjoin\s+(?:us|our)\b/,
+    /\babout\s+us\b/,
+    /\bwhy\s+us\b/,
+    /\b(interested|drawn|attracted)\s+(?:in|to)\s+this\b/,
+    /\bgood\s+fit\s+for\s+this\b/,
+    /\bwhy\s+(?:do|are|would)\s+you\b.*\b(here|this|us|our)\b/,
+  ];
+
+  return pointsAtEmployer.some((re) => re.test(q));
+}
+
+async function gemini(prompt, apiKey, maxTokens = 600) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${apiKey}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.6, maxOutputTokens: maxTokens },
+      }),
+    },
+  );
+  if (res.status === 429) throw new Error("RATE_LIMIT");
+  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
+  const data = await res.json();
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) throw new Error("empty response");
+  return text.trim();
+}
+
+const PROMPT = `You are answering one question on a job application, as the candidate.
+
+RULES
+- Write in first person, as the candidate. Never mention being an AI.
+- Use ONLY facts present in the resume. Never invent an employer, a job title,
+  a date, a degree, a certification, a metric or a skill.
+- Be specific to THIS job: name something real from the posting and connect it
+  to something real from the resume.
+- Plain prose. No bullet points, no headings, no markdown, no placeholders
+  like [Company] — write the actual name.
+- No throat-clearing. Do not open with "I am excited" or "I am passionate".
+  Start with substance.
+- {LENGTH}
+
+Return ONLY the answer text. Nothing before or after it.
+
+COMPANY: {COMPANY}
+ROLE: {TITLE}
+
+JOB POSTING:
+{POSTING}
+
+CANDIDATE RESUME:
+{RESUME}
+
+QUESTION:
+{QUESTION}`;
+
+/** Rough length guidance from the form's own field limit. */
+function lengthRule(maxLength) {
+  if (maxLength && maxLength < 300) return "Two sentences at most. The field is short.";
+  if (maxLength && maxLength < 800) return "Three or four sentences.";
+  return "Four to six sentences. One tight paragraph.";
+}
+
+/**
+ * Produce an answer for one open-ended question.
+ *
+ * Returns { answer, cacheable } or null if it could not be generated.
+ * Caching is the caller's job, but `cacheable` tells it whether storing this
+ * answer would be safe.
+ */
+export async function generateAnswer({
+  question, job, resume, profile, apiKey, maxLength,
+}) {
+  if (!apiKey) return null;
+  if (!question || question.length < 5) return null;
+
+  const specific = isEmployerSpecific(question, job?.company);
+
+  const prompt = PROMPT
+    .replace("{LENGTH}", lengthRule(maxLength))
+    .replace("{COMPANY}", job?.company || "the company")
+    .replace("{TITLE}", job?.title || "this role")
+    .replace("{POSTING}", (job?.description || "No posting text available.").slice(0, 3000))
+    .replace("{RESUME}", (resume || "").slice(0, 4000))
+    .replace("{QUESTION}", question);
+
+  let text;
+  try {
+    text = await gemini(prompt, apiKey, maxLength && maxLength < 400 ? 300 : 700);
+  } catch (e) {
+    if (String(e.message) === "RATE_LIMIT") return null;
+    return null;
+  }
+
+  // Strip anything that reads as a model preamble or markdown leaking through.
+  let answer = text
+    .replace(/^(here'?s?|here is|sure[,!]?|certainly[,!]?)[^\n]*\n+/i, "")
+    .replace(/^["'`]+|["'`]+$/g, "")
+    .replace(/\*\*/g, "")
+    .replace(/^#+\s*/gm, "")
+    .trim();
+
+  if (maxLength && answer.length > maxLength) {
+    // Cut at a sentence boundary rather than mid-word.
+    const cut = answer.slice(0, maxLength);
+    const lastStop = Math.max(cut.lastIndexOf("."), cut.lastIndexOf("!"), cut.lastIndexOf("?"));
+    answer = lastStop > maxLength * 0.5 ? cut.slice(0, lastStop + 1) : cut.trim();
+  }
+
+  if (answer.length < 20) return null;
+
+  // A fabrication guard that is cheap and catches the common case: if the
+  // model named a company that is neither the employer nor in the resume,
+  // something was invented.
+  const named = answer.match(/\b[A-Z][a-zA-Z]{2,}(?:\s+[A-Z][a-zA-Z]{2,})?\b/g) || [];
+  const resumeLower = (resume || "").toLowerCase();
+  const companyLower = (job?.company || "").toLowerCase();
+  const suspicious = named.filter((n) => {
+    const l = n.toLowerCase();
+    if (l.length < 4) return false;
+    if (companyLower.includes(l) || l.includes(companyLower)) return false;
+    if (resumeLower.includes(l)) return false;
+    if ((job?.title || "").toLowerCase().includes(l)) return false;
+    return /\b(Inc|LLC|Corp|Technologies|Solutions|Systems|Group)\b/.test(n);
+  });
+  if (suspicious.length) return null;   // let a human handle it rather than risk it
+
+  return { answer, cacheable: !specific };
+}
+```
+
+--------------------------------------------------------------------------------
+  4b.  WIRE IT INTO apply.mjs
+--------------------------------------------------------------------------------
+
+At the top:
+
+    import { generateAnswer, isEmployerSpecific } from "./answers.mjs";
+
+In the fill loop, where a TEXTAREA or a long text field currently gets pushed
+onto `unknown`, do this instead:
+
+    1. Look it up in saved answers first (cheapest, and human-confirmed).
+    2. If not found and GEMINI_API_KEY is set, call:
+
+         const result = await generateAnswer({
+           question: label,
+           job,                       // title, company, description
+           resume: profile.resume_text,
+           profile,
+           apiKey: process.env.GEMINI_API_KEY,
+           maxLength: await el.getAttribute("maxlength"),
+         });
+
+    3. If it returns an answer, fill the field with `result.answer`.
+    4. Save it to the `answers` table ONLY when `result.cacheable` is true,
+       with `reusable = true, generated = true, confirmed = false`.
+       When `cacheable` is false, DO NOT SAVE IT.
+    5. If it returns null, fall back to the current behaviour: record the
+       question as unanswered so a human can fill it in.
+
+  THE RULE THAT MATTERS: never reuse an employer-specific answer.
+  "Why do you want to work at Target?" produces a Target-specific paragraph.
+  Reusing it on a JPMorgan application submits praise for Target to a bank.
+  `generateAnswer` already classifies this and returns `cacheable: false`;
+  honour it.
+
+  Also add GEMINI_API_KEY as a GitHub repository secret and pass it through
+  in the workflow's env block, next to the two existing secrets.
+
+
+================================================================================
+  PART 5 — RESUME FILE UPLOAD
+================================================================================
+
+Right now Settings only accepts pasted text or a .txt file. Accept a real
+resume.
+
+  - Add .pdf and .docx to the upload control.
+  - Parse them IN THE BROWSER, not in an Edge Function:
+      PDF  -> pdfjs-dist, concatenating the text of every page
+      DOCX -> a zip reader (jszip); read `word/document.xml`, convert each
+              `</w:p>` to a newline, then strip the remaining tags
+    Both are pure client-side libraries, which keeps this working on a phone
+    and avoids a server round trip.
+  - Put the extracted text into `profile.resume_text`, which is what
+    everything downstream already reads. Also store the original file in the
+    `artifacts` bucket so the real document can be uploaded to employers
+    later.
+  - Show the result immediately: word count, and a warning if under 200
+    characters came out.
+
+  THE FAILURE TO CATCH: a scanned or photographed PDF has no embedded text.
+  Extraction returns almost nothing, and without a check the AI would tailor
+  from an empty resume and nobody would know. If the extracted text is under
+  200 characters, show a red message: "Almost no text came out of this file —
+  it is probably a scan. Export a text PDF from Word or Google Docs, or
+  upload a .docx."
+
+
+================================================================================
+  PART 6 — UI
+================================================================================
+
+6a. SETTINGS -> COMPANIES: ONE PASTE BOX
+
+   Replace the three-field add row (name / ats / token) with a single input:
+
+     label:  "paste a company's careers page URL"
+     helper: "find a company you want to work for, open its jobs page, and
+              paste the address. works with Workday, Greenhouse, Lever,
+              Ashby, Workable and SmartRecruiters — which covers most large
+              employers."
+
+   On submit, call `parseCareersUrl(url, name)`:
+     - success -> insert into companies with ats, token, pod, site,
+                  careers_url, and show "added: {ats} / {token}"
+     - null    -> show `explainUnrecognized(url)` verbatim. It gives a
+                  different, specific message for a LinkedIn link, a job
+                  board link, and a company homepage. Do not replace it with
+                  "invalid URL" — the useful part is telling them to click
+                  through to the actual listings page.
+
+   Keep an optional company-name field beside it, since a URL does not always
+   carry a readable name.
+
+   In the companies table, add columns for last_pulled, job_count and
+   last_error, so a portal that has stopped returning jobs is visible rather
+   than silently contributing nothing.
+
+6b. SETTINGS -> SEARCH: DISTANCE
+
+   Add above the existing locations field:
+
+     home_city                text, "home city" (e.g. "Freehold, NJ")
+     radius_miles             slider 0-100, default 40, "search radius"
+                              0 means no distance limit
+     include_remote           toggle, default on, "always include remote jobs"
+     include_unknown_location toggle, default on,
+                              "keep jobs whose location can't be determined"
+
+   Under the radius slider show a live count from v_stats:
+     "{within_25mi} jobs within 25 mi · {within_40mi} within 40 mi"
+
+   Helper under include_unknown_location: "many postings say 'Multiple
+   Locations' or nothing at all. Turning this off discards them."
+
+6c. JOBS TABLE: DISTANCE COLUMN
+
+   Add a distance column showing `distance_miles` as e.g. "18 mi", "Remote"
+   when remote is true, and "—" when unknown. Make it sortable, and add a
+   max-distance filter to the filter bar.
+
+6d. ANSWERS PAGE: SHOW WHAT WAS WRITTEN FOR YOU
+
+   The answers table now has `generated` and `reusable`. In the [ saved ] tab,
+   tag rows where `generated` is true with a dim "auto" label, so it is
+   visible which answers were written by the system and can be reviewed.
+
+   Employer-specific answers are never stored, so none will appear here —
+   that is correct, not a bug.
+
+
+================================================================================
+  WHEN YOU ARE DONE
+================================================================================
+
+Report per part: ALREADY DONE / FIXED / CREATED, and what you changed.
+
+Then tell me:
+  - whether GEMINI_API_KEY is set as a GitHub repository secret
+  - what to paste into the new Companies box to test it
+
+Two things that look like failures but are not:
+  - A Workday company returning jobs with no description. Expected — the
+    search API does not include one.
+  - Jobs with a blank distance. Expected for remote roles and for postings
+    whose location cannot be geocoded.
