@@ -1,0 +1,237 @@
+================================================================================
+  PASTE THIS INTO LOVABLE
+  The backend is already in the repo. This is the UI pass.
+================================================================================
+
+The branch `claude/careers-portals-distance-inbox` has been merged into main.
+Pull it before you start — do not rewrite any of it, and do not recreate it as
+Supabase Edge Functions. It is written as TanStack server functions to match
+how discovery and scoring already work here.
+
+What is already done and must be left alone:
+  src/lib/careers.ts              detect which ATS a careers URL belongs to
+  src/lib/workday.server.ts       pull postings from any Workday tenant
+  src/lib/geo.server.ts           geocode + cache, for real mile distances
+  src/lib/classify.server.ts      sort employer replies, draft answers to them
+  src/lib/email.server.ts         the ingest pipeline
+  src/routes/api/public/email/ingest.ts   the Gmail bridge's endpoint
+  src/lib/discover.server.ts      now fetches Workday and filters by distance
+  src/lib/engine.functions.ts     now exports addCompanyByUrl
+  answers.mjs + apply.mjs         the applier now writes open-ended answers
+  gmail-bridge/Code.gs            the Apps Script the user installs
+  supabase/migrations/20261118190000_careers_portals_and_distance.sql
+  supabase/migrations/20261118190100_inbox.sql
+
+Your job is five things.
+
+
+--------------------------------------------------------------------------------
+  1. APPLY THE MIGRATIONS, THEN REGENERATE TYPES
+--------------------------------------------------------------------------------
+
+Run both migration files above against the database, then regenerate
+src/integrations/supabase/types.ts.
+
+Until the types are regenerated the new columns are invisible to TypeScript.
+One place already works around that with an explicit local type —
+`addCompanyByUrl` in src/lib/engine.functions.ts. Once types are regenerated,
+replace that local `CompanyUpsert` cast with the normal typed client and
+delete the comment above it.
+
+New columns you will see afterwards:
+  companies   pod, site, careers_url, last_error
+  jobs        lat, lon, distance_miles
+  profile     home_city, home_lat, home_lon, auto_reply
+  search_config  radius_miles, include_remote, include_unknown_location
+  emails      thread_id, to_addr, direction, confidence, classify_why,
+              reply_draft, reply_state, replied_at, reply_error
+  answers     reusable, generated
+  new tables  geo_cache, email_sync
+  new views   v_inbox, v_email_stats, and v_stats gains within_25mi/within_40mi
+
+
+--------------------------------------------------------------------------------
+  2. SETTINGS -> COMPANIES: ONE PASTE BOX
+--------------------------------------------------------------------------------
+
+Replace the three-field add row (name / ats / token) with a single input.
+
+  label:  "paste a company's careers page URL"
+  helper: "find a company you want to work for, open its jobs page, and paste
+           the address. works with Workday, Greenhouse, Lever, Ashby, Workable
+           and SmartRecruiters — which covers most large employers."
+
+On submit call the existing `addCompanyByUrl` server function. It returns
+{ ok, message }. Show `message` either way — on failure it is already a
+specific, useful sentence (a LinkedIn link, a job board link and a company
+homepage each get a different one). Do not replace it with "invalid URL".
+
+Keep an optional company-name field beside it, since a URL does not always
+carry a readable name.
+
+In the companies table add columns for last_pulled, job_count and last_error,
+so a portal that has stopped returning jobs is visible instead of silently
+contributing nothing.
+
+
+--------------------------------------------------------------------------------
+  3. SETTINGS -> SEARCH: DISTANCE
+--------------------------------------------------------------------------------
+
+Add above the existing locations field:
+
+  home_city                text, "home city"  (e.g. "Freehold, NJ")
+  radius_miles             slider 0-100, default 40, "search radius"
+                           0 means no distance limit
+  include_remote           toggle, default on, "always include remote jobs"
+  include_unknown_location toggle, default on,
+                           "keep jobs whose location can't be determined"
+
+Under the slider, a live count from v_stats:
+  "{within_25mi} jobs within 25 mi · {within_40mi} within 40 mi"
+
+Helper under include_unknown_location: "many postings say 'Multiple Locations'
+or nothing at all. Turning this off discards them."
+
+On the jobs table, add a sortable distance column: "18 mi", "Remote" when
+remote is true, "—" when unknown. Add a max-distance filter to the filter bar.
+
+
+--------------------------------------------------------------------------------
+  4. INBOX: THE REPLY EDITOR
+--------------------------------------------------------------------------------
+
+The inbox screen already exists and already filters by category. Add two
+things.
+
+Expanding a row: if reply_draft is set, show it in an editable textarea with
+  [ send ]     -> set reply_state = 'approved'
+  [ discard ]  -> set reply_state = 'none', clear reply_draft
+  [ rewrite ]  -> clear reply_draft so the next sync writes a new one
+
+The bridge picks up 'approved' within five minutes and sends it in-thread.
+Show the state on the row: drafted / queued / sent HH:MM / failed. On failed,
+show reply_error — a silent failure here means believing you answered a
+recruiter when you did not.
+
+Reorder the category chips so interview and offer come first. Those are what
+the panel gets opened to find. Mark is_read = true when a row is expanded.
+
+Settings -> Email, a new section:
+  auto_reply   toggle, default off, "send replies to interview requests
+               without showing me first"
+               helper: "off: drafts wait here. on: a reply to a scheduling
+               request goes out within five minutes. offers and assessments
+               always wait, whatever this is set to."
+
+  Bridge status from the email_sync table: last_run_at as "last sync: 2
+  minutes ago", green under 15 minutes old and red otherwise, plus
+  last_status and last_error. A bridge that has quietly stopped looks exactly
+  like an empty inbox, and this is the only thing that tells them apart.
+
+  Below that, a read-only code block of gmail-bridge/Code.gs with a [ copy ]
+  button and the setup steps from its header comment.
+
+Do NOT add a separate contact_email field. profile.email is already the
+address the applier types into employer forms; a second field meaning the same
+thing is just one more place for them to disagree.
+
+
+--------------------------------------------------------------------------------
+  5. DASHBOARD: THE CONFIRMATION GAP
+--------------------------------------------------------------------------------
+
+Add a card reading v_email_stats:
+
+  applications sent       {applications_sent}
+  confirmed by employer   {applications_confirmed}
+
+When confirmed is under 70% of sent, show it in the warning colour with:
+"{n} applications have no confirmation email. The applier may be reporting
+submissions that did not land."
+
+This is the most valuable number in the system. Every other figure is the
+applier's own report of its own behaviour — it says it applied, so the panel
+says applied. A confirmation email is the employer independently saying the
+application arrived. If the applier claims 40 and 12 receipts come back, the
+applier is broken, and nothing else here can reveal that. Do not hide the card
+when the numbers look good.
+
+Also add interview and offer counts beside the existing dashboard stats, and
+an unread badge on the INBOX nav item from v_email_stats.unread.
+
+
+--------------------------------------------------------------------------------
+  6. RESUME UPLOAD: PDF AND DOCX
+--------------------------------------------------------------------------------
+
+Settings currently accepts pasted text or .txt only. Accept a real resume.
+
+Add pdfjs-dist and jszip, and parse IN THE BROWSER — not on the server, so it
+keeps working on a phone with no round trip:
+  PDF  -> pdfjs-dist, concatenating the text of every page
+  DOCX -> jszip; read word/document.xml, turn each </w:p> into a newline,
+          then strip the remaining tags
+
+Put the extracted text in profile.resume_text, which is what everything
+downstream already reads, and keep the original file in storage so the real
+document can still be uploaded to employers. Show word count on success.
+
+THE FAILURE TO CATCH: a scanned or photographed PDF contains no text.
+Extraction returns almost nothing, and without a check the AI would tailor
+from an empty resume and nobody would know. If the extracted text is under 200
+characters, show a red message: "Almost no text came out of this file — it is
+probably a scan. Export a text PDF from Word or Google Docs, or upload a
+.docx."
+
+
+================================================================================
+  SECRETS
+================================================================================
+
+Confirm these are set, and tell me which were missing:
+
+  GEMINI_API_KEY   needed for answer-writing and reply drafts. Everything else
+                   works without it — classification is rule-based and uses no
+                   AI at all.
+  ENGINE_API_KEY   already used by the cron sweep. The Gmail bridge
+                   authenticates with the same key. If it is not set, generate
+                   one and show it to me.
+
+
+================================================================================
+  THINGS THAT WILL LOOK LIKE BUGS AND ARE NOT
+================================================================================
+
+Do not "fix" these.
+
+1. Workday jobs arrive with no description. The Workday search API does not
+   return one. The scorer works from title and location; the applier reads the
+   posting page itself. Do not fetch each description during discovery — with
+   thousands of postings it would blow the time limit.
+
+2. Some jobs have a blank distance. Expected for remote roles and for postings
+   whose location cannot be geocoded.
+
+3. Some inbox rows show no matched job. Matching is deliberately conservative;
+   leaving an email unattached is better than attaching a rejection to the
+   wrong job.
+
+4. In classify.server.ts, rejection is tested before interview and
+   confirmation is tested last. This is load-bearing and there are tests behind
+   it. Rejection templates say "we have decided not to move your application
+   forward to the interview stage"; checking "interview" first reports an
+   interview that does not exist. And "Thank you for your interest in Target"
+   is the standard subject on both a receipt and a rejection.
+
+5. Interview and offer rules skip hypothetical sentences. The standard receipt
+   ends "if your qualifications match our needs we will contact you to
+   schedule an interview", which promises an interview and is a receipt.
+
+6. Employer-specific answers are never saved to the answers table, so the
+   Answers page will show none of them. That is correct: reusing the Target
+   paragraph on a JPMorgan application is the one mistake here a human sees
+   instantly.
+
+
+Report what you changed per section, and anything you chose not to do.
