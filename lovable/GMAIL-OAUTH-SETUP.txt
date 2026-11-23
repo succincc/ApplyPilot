@@ -1,0 +1,250 @@
+================================================================================
+  CONNECTING GMAIL TO APPLYPILOT
+  A one-time setup. About 20 minutes.
+================================================================================
+
+WHAT THIS BUYS YOU
+
+  - Confirmation tracking. "Thank you for your application" arriving in your
+    inbox is the only independent proof an application actually landed. Right
+    now the dashboard says 4 sent / 0 confirmed and cannot tell you which.
+  - Workday verification codes. Large employers email a code before a new
+    account works. Reading it is what finishes automatic registration.
+  - Replies. Answering a recruiter from the address that applied, in the same
+    thread.
+
+USE ONE GOOGLE ACCOUNT FOR EVERYTHING BELOW
+
+  The account whose Gmail you want read. It must be the same account that
+  owns the Google Cloud project AND the Search Console property — Google
+  refuses to verify a domain where those differ. Check the avatar in the top
+  right of every page before you click anything.
+
+DO THIS ON A LAPTOP IF YOU CAN
+
+  Google Cloud Console is usable on a phone but genuinely painful — nested
+  menus, wide tables, dialogs that overflow. If you only have a phone, use
+  Chrome and turn on Desktop Site. Budget double the time.
+
+NEVER ENABLE BILLING on this project. It is not needed for Gmail, and
+enabling it would delete the Gemini free tier on the same project.
+
+
+================================================================================
+  BEFORE YOU START — two checks
+================================================================================
+
+1. https://applynow.lol loads with a padlock.
+   If the padlock is missing or the site does not load, the SSL certificate
+   has not been issued yet. Wait. OAuth will not work over plain HTTP.
+
+2. Open this in a browser:
+
+       https://applynow.lol/api/public/email/ingest
+
+   You want to see:  Unauthorized     (a 401)
+
+   That means the server route exists and refused you for having no key,
+   which is correct. If you see a 404 or the panel's front page instead, the
+   custom domain is not serving server routes — stop here and tell me,
+   because the OAuth callback would fail the same way and the error Google
+   gives for it is misleading.
+
+
+================================================================================
+  PART A — PROVE YOU OWN THE DOMAIN
+================================================================================
+
+Google will not let you list a domain on a consent screen unless you have
+verified it. This is the step that cannot be done with the free
+.lovable.app address, because that domain is not yours.
+
+A1. Go to  search.google.com/search-console
+
+A2. Add property → choose the LEFT option, "Domain" (not "URL prefix").
+    Enter:  applynow.lol
+
+A3. It shows a TXT record. Copy the value — it looks like
+    google-site-verification=xxxxxxxxxxxxxxxxxxxx
+
+A4. In GoDaddy: My Products → applynow.lol → DNS → Add New Record
+        Type:  TXT
+        Name:  @
+        Value: (paste)
+        TTL:   default
+    Save.
+
+A5. Back in Search Console, click Verify.
+    If it fails, wait 10 minutes and try again — DNS takes time to spread.
+    GoDaddy is usually quick but not instant.
+
+Do not move on until this says verified.
+
+
+================================================================================
+  PART B — TURN ON THE GMAIL API
+================================================================================
+
+B1. Go to  console.cloud.google.com
+
+B2. Top left, the project dropdown. Select the NEW project you made for the
+    Gemini key — the one with no billing on it. If you are not sure which,
+    open aistudio.google.com, find your API key, and read the project name
+    beside it.
+
+B3. Left menu → APIs & Services → Library
+    Search: Gmail API
+    Open it → Enable
+
+
+================================================================================
+  PART C — THE CONSENT SCREEN
+================================================================================
+
+This is the screen you yourself will see when you connect your mailbox.
+
+C1. APIs & Services → OAuth consent screen
+
+C2. User type: External. Create.
+    (Internal is only available to Google Workspace organisations.)
+
+C3. App information
+        App name:              ApplyPilot
+        User support email:    your own address
+        App logo:              skip it
+
+    SKIPPING THE LOGO MATTERS. Uploading one triggers Google's brand
+    verification review, which takes days and is not needed here.
+
+C4. App domain
+        Application home page:      https://applynow.lol
+        Privacy policy link:        https://applynow.lol/privacy
+        Terms of service:           leave blank
+
+    If /privacy does not exist yet, ask Lovable for it first — see PART F.
+
+C5. Authorized domains → Add domain → applynow.lol
+    This only works because of Part A.
+
+C6. Developer contact information: your own address. Save and continue.
+
+C7. Scopes → Add or remove scopes.
+    The list is long; use the filter box. Tick exactly these two:
+
+        .../auth/gmail.readonly     Read all resources and their metadata
+        .../auth/gmail.send         Send email on your behalf
+
+    Nothing else. Both are "restricted" scopes, which Google will warn about.
+    That is expected and fine for your own account.
+
+    Deliberately NOT included: gmail.modify and full gmail access, which
+    allow deleting mail. Reading and sending is all this needs, and a
+    narrower grant is a smaller mistake if anything ever goes wrong.
+
+    Update → Save and continue.
+
+C8. Test users: skip. Save and continue.
+
+C9. ===> THE STEP THAT MATTERS MOST <===
+
+    Back on the OAuth consent screen page, find Publishing status.
+
+    It will say "Testing". Click PUBLISH APP and confirm.
+    It must end up reading: In production
+
+    WHY: while an app is in Testing, Google expires its refresh token after
+    SEVEN DAYS, on a fixed clock. Your mailbox would silently disconnect
+    every week, forever. In production the token lasts until you revoke it.
+
+    If it asks you to "prepare for verification", you can ignore that. You
+    are the only user. You will see an "unverified app" warning once, when
+    you connect — that is the expected outcome, not a failure.
+
+
+================================================================================
+  PART D — CREATE THE CREDENTIALS
+================================================================================
+
+D1. APIs & Services → Credentials → Create credentials → OAuth client ID
+
+D2. Application type: Web application
+    Name: ApplyPilot panel
+
+D3. Authorised redirect URIs → ADD URI, and paste exactly:
+
+        https://applynow.lol/api/public/google/callback
+
+    Exactly. No trailing slash, https not http, no www. Google compares this
+    character for character and the error when it does not match says only
+    "redirect_uri_mismatch".
+
+D4. Create. A box appears with:
+
+        Client ID       ends in .apps.googleusercontent.com
+        Client secret   starts with GOCSPX-
+
+    Keep this tab open for the next part.
+
+
+================================================================================
+  PART E — HAND THEM OVER
+================================================================================
+
+E1. The CLIENT ID is not a secret. Paste it to me in chat.
+
+E2. The CLIENT SECRET is. Do NOT paste it in chat, to me or to Lovable.
+    Tell Lovable:
+
+        Open the secure secret form so I can paste GOOGLE_CLIENT_SECRET.
+        Also add GOOGLE_CLIENT_ID with this value: <paste the client id>
+
+    Lovable's secure form keeps it out of the chat log. It has printed a
+    password in plaintext in this project once already.
+
+E3. Tell me when both are saved. The connect button and everything behind it
+    is already written and waiting on these two values.
+
+
+================================================================================
+  PART F — THE PRIVACY PAGE (only if /privacy 404s)
+================================================================================
+
+Send Lovable:
+
+    Add a page at /privacy, publicly reachable with no login. Plain text is
+    fine. It should say: ApplyPilot is a private single-user job application
+    tool. It stores the owner's resume, profile and job applications. With
+    Gmail access connected it reads the owner's email to detect application
+    confirmations and verification codes, and sends replies on their behalf.
+    No data is shared with anyone, and nothing is sold. Contact: <your email>.
+
+Google requires a reachable privacy policy on a verified domain for a
+published external app. It does not grade the prose.
+
+
+================================================================================
+  WHEN IT GOES WRONG
+================================================================================
+
+"redirect_uri_mismatch"
+    The URI in Part D does not match byte for byte. Check for a trailing
+    slash, http instead of https, or a typo in the path.
+
+"Access blocked: this app's request is invalid"
+    Usually a scope that was not saved, or the consent screen left
+    incomplete. Re-open Part C and check every section shows a tick.
+
+"Google hasn't verified this app"
+    EXPECTED. Click Advanced → Go to ApplyPilot (unsafe). It is your own app
+    on your own account. The wording is for strangers, not for you.
+
+"This app is blocked" / asks for a security assessment
+    Publishing status probably reverted, or a logo was uploaded. Remove the
+    logo and re-check Part C9.
+
+Mailbox disconnects after about a week
+    Publishing status is Testing, not In production. Part C9.
+
+Verification in Part A will not complete
+    The Search Console account and the Cloud project owner are different
+    Google accounts. Check the avatar in the top right of both.
