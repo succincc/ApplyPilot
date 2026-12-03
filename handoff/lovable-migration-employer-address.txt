@@ -1,0 +1,22 @@
+Apply the migration file `supabase/migrations/20261212100000_employer_address_evidence.sql` exactly as written, with no
+edits (it is additive and safe to apply twice). Then mirror it into `drizzle/migrations` and regenerate
+`src/integrations/supabase/types.ts`, the whole file. Do not change any page, component or server function. Then run
+this query and paste its one row back; every value must be `true`:
+
+```sql
+select
+  (select count(*) = 5 from information_schema.columns where table_schema = 'public' and table_name = 'employer_addresses'
+     and column_name in ('source_url', 'provenance', 'verified_at', 'evidence', 'research_method')) as five_columns,
+  (select count(*) = 4 from pg_constraint where conrelid = 'public.employer_addresses'::regclass
+     and conname in ('employer_addresses_source_url_shape', 'employer_addresses_provenance_known',
+                     'employer_addresses_evidence_short', 'employer_addresses_method_shape')) as four_checks,
+  (select count(*) = 1 from pg_trigger where tgrelid = 'public.employer_addresses'::regclass
+     and tgname = 'trg_employer_address_provenance' and not tgisinternal) as one_trigger,
+  (not has_table_privilege('anon', 'public.employer_addresses', 'select')
+     and not has_function_privilege('anon', 'public.employer_address_provenance()', 'execute')) as nothing_to_anon,
+  (select relrowsecurity from pg_class where oid = 'public.employer_addresses'::regclass) as row_level_security_on,
+  (select count(*) = 0 from public.employer_addresses
+    where (status = 'confirmed' and provenance is distinct from 'user_confirmed')
+       or (status = 'resolved' and provenance is null)
+       or (status in ('asked', 'declined') and provenance is not null)) as provenance_follows_status;
+```
