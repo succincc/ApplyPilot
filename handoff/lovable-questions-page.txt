@@ -1,0 +1,44 @@
+Restructure the Questions page (src/routes/_authenticated/review.tsx). The server is already on main. Do not change any server function or file in src/lib.
+
+1. Three sections, in this order:
+
+   A. "Needs your attention" (always open). Show only what is still unanswered:
+      - Resolve All items with layer "yours" AND answeredSincePass not true.
+      - Answer-once facts not yet saved.
+      - Standing questions whose value is null.
+      - The work-authorization card, only if workAuthState().authorized or workAuthState().sponsorship is null. Show only the null question(s).
+      - The availability card, only if it has no confirmedAt.
+      - The relatives card, only if it has no saved value.
+      Header: "{n} questions need you · {m} applications waiting".
+      If n = 0: "Nothing needs you right now. ApplyNow keeps applying."
+
+   B. "Confirmed information" (a collapsed <details>, closed by default, title shows the count).
+      One compact line per answered item: label, the saved value, and the date it was saved.
+      Each line has an "Edit" link that opens the existing editor for that item inline.
+      Covers: work authorization, sponsorship, every standing answer with a value, availability, relatives, and answer-once facts that are saved.
+      Never show these again in section A.
+
+   C. "ApplyNow is handling" (a collapsed <details>, closed by default, with a count).
+      Resolve All items whose layer is not "yours", or whose answeredSincePass is true.
+      One line each: the label, then
+      - "Applying your answer" when answeredSincePass is true;
+      - otherwise, by layer:
+        - researchable: "Researching"
+        - recognition: "Reading the form again"
+        - form execution: "Fixing the form step"
+        - external: "Waiting on the employer's site".
+      No buttons.
+
+2. One-click saving for every Yes/No and option button: work authorization, sponsorship, standing pick-one answers, answer-once facts with options.
+   - Tapping an option saves immediately.
+   - Show an inline status next to the item: "Saving…", then "Saved ✓", or "Couldn't save — Retry".
+   - Remove the separate Save and "Confirm these" buttons for option items.
+   - Free-text answers keep one Save button, with the same status line.
+   - Sensitive items and consents keep their explicit confirm step unchanged.
+   - Disable the item while it is saving so a double tap cannot send two saves.
+
+3. After any successful save, invalidate the queries ["work-auth-state"], ["resolve-status"], the standing-answers query and the review query, so the item moves from A to B at once without a page reload.
+   Do not add polling beyond what Resolve All already does while a pass is pending.
+
+4. Keep every element id used for scrolling (standing-q-*, work-auth-questions, work-availability-card, review-card-questions).
+   When an item is opened from a link, scroll to it inside whichever section holds it, opening that <details> first.
